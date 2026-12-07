@@ -119,6 +119,11 @@ What the launchers' new calls are is listed at the top of `src/more.rs`. What ch
 - **The relay** answers a ping (kind 5, `S6\x05` and 8 bytes, at most 50 a second an address) for the launchers' connection test.
 - **Ratings** (`src/ratings.rs`): Weng and Lin's Bayesian approximation (Bradley-Terry, every pair of teams), from their 2011 paper; 1500 / 500 to start, shown as mean minus three uncertainties. A game is settled from its players' launchers' reports (`src/games.rs`): rated only with two sides of players, no AI, no sim mods, not a resumed save, three minutes at least, and two players' games agreeing on who won.
 
+## The rest of Reforged
+
+The game: [Supreme-Commander-Reforged](https://github.com/drexilareforged-maker/Supreme-Commander-Reforged). The launcher:
+[reforged-launcher](https://github.com/drexilareforged-maker/reforged-launcher). Downloads: [reforgedalliance.com](https://reforgedalliance.com).
+
 ## How Reforged is made
 
 Reforged is designed, directed and tested by its project lead. Much of its code was written with an AI coding
