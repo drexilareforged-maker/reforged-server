@@ -1,0 +1,326 @@
+// sc64-server: the SupCom 64 server, and its admin commands.
+//   sc64-server serve   [--data <dir>] [--http 0.0.0.0:16500] [--relay 0.0.0.0:16501] [--plain] [--live-delay SECONDS]
+//   sc64-server invite  [count] [--note <text>] [--data <dir>]     new invite codes, one account each
+//   sc64-server invites [--data <dir>]                              the codes, and who used them
+//   sc64-server users   [--data <dir>]
+//   sc64-server ban <name> [--days N] [--reason TEXT] / unban <name> [--data <dir>]   (no --days: for good)
+//   sc64-server mute <name> [--hours N] / unmute <name>               no chat in lobbies (24 hours unless said)
+//   sc64-server admin <name> on|off                                    the launcher's admin tools for that account
+//   sc64-server reports [--all]  /  report-done <id>                  players' reports of one another
+//   sc64-server maps [--all]  /  approve-map <id> / reject-map <id> [--note TEXT]   the map vault's waiting maps
+//   sc64-server notice <text> [--minutes N]  /  notice --clear         the notice before maintenance, to everyone
+//   sc64-server games [--limit N]                                      the newest online games and their results
+//   sc64-server reset-code <name>                                      a one-time code (a day) the player sets a new password with
+//   sc64-server crashes  /  crash <id>                                 players' crash reports, and one report's log
+//   sc64-server keygen <key file>       a new update-signing key (keep it on your own PC); prints its public half
+//   sc64-server sign <key file> launcher|game <version> <file> [--notes <text>]
+//                                       the file's entry for the update manifest (its SHA-256, size and signature)
+use ed25519_dalek::{Signer, SigningKey};
+use sc64_server::db::{hex, unhex, Db};
+use std::path::PathBuf;
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: sc64-server serve [--data DIR] [--http ADDR] [--relay ADDR] [--plain] [--live-delay SECONDS]\n       \
+         sc64-server invite [COUNT] [--note TEXT] | invites | users | ban NAME [--days N] [--reason T] | unban NAME   [--data DIR]\n       \
+         sc64-server mute NAME [--hours N] | unmute NAME | admin NAME on|off | reports [--all] | report-done ID   [--data DIR]\n       \
+         sc64-server maps [--all] | approve-map ID | reject-map ID [--note T] | notice TEXT [--minutes N] | notice --clear | games   [--data DIR]\n       \
+         sc64-server signup open|invite | shared-files approved|open | approve-mod ZIP|HASH [--name T] | mod-requests | bad-names   [--data DIR]
+                sc64-server keygen KEYFILE | sign KEYFILE launcher|game VERSION FILE [--notes TEXT]"
+    );
+    std::process::exit(2)
+}
+
+fn no_account(name: &str) -> ! {
+    eprintln!("no account named {}", name);
+    std::process::exit(1)
+}
+
+fn fail(e: &str) -> ! {
+    eprintln!("sc64-server: {}", e);
+    std::process::exit(1)
+}
+
+/// A time as UTC, "2026-12-01 21:40 UTC" (the admin commands' lists)
+fn stamp(t: i64) -> String {
+    let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
+    // (the civil date from the days since 1970: Howard Hinnant's days_from_civil, backwards)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02} {:02}:{:02} UTC", y, m, d, secs / 3600, secs % 3600 / 60)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
+    let has = |name: &str| args.iter().any(|a| a == name);
+    // (the words that are not options, nor an option's value)
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            i += if matches!(args[i].as_str(), "--plain" | "--all" | "--clear") { 1 } else { 2 };
+        } else {
+            words.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let data = PathBuf::from(opt("--data").unwrap_or_else(|| "sc64-data".into()));
+    let open = || Db::open(&data).unwrap_or_else(|e| {
+        eprintln!("sc64-server: {}", e);
+        std::process::exit(1)
+    });
+    match words.first().map(String::as_str).unwrap_or("") {
+        "serve" => {
+            let parse = |name: &str, d: &str| opt(name).unwrap_or_else(|| d.into()).parse().unwrap_or_else(|_| usage());
+            let live_delay = opt("--live-delay").map(|s| std::time::Duration::from_secs(s.parse().unwrap_or_else(|_| usage())));
+            let cfg = sc64_server::Config { data: data.clone(), http: parse("--http", "0.0.0.0:16500"), relay: parse("--relay", "0.0.0.0:16501"), plain: has("--plain"), live_delay };
+            let rt = tokio::runtime::Runtime::new().expect("a Tokio runtime");
+            rt.block_on(async {
+                match sc64_server::start(cfg).await {
+                    Ok(r) => {
+                        println!("sc64-server: the API on {} ({}), the relay on UDP {}, data in {}", r.http, if r.fingerprint.is_empty() { "plain HTTP" } else { "HTTPS" }, r.relay, data.display());
+                        if !r.fingerprint.is_empty() {
+                            println!("sc64-server: certificate SHA-256 {} (the launcher pins it)", r.fingerprint);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("sc64-server: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+                let _ = tokio::signal::ctrl_c().await;
+                println!("sc64-server: stopped");
+            });
+        }
+        "invite" => {
+            let n = words.get(1).and_then(|s| s.parse().ok()).unwrap_or(1usize).clamp(1, 100);
+            for code in open().make_invites(n, &opt("--note").unwrap_or_default()) {
+                println!("{}", code);
+            }
+        }
+        "invites" => {
+            for (code, note, by) in open().invites() {
+                println!("{}  {}  {}", code, by.map(|b| format!("used by {}", b)).unwrap_or_else(|| "unused".into()), note);
+            }
+        }
+        "users" => {
+            for (u, banned, _) in open().users() {
+                println!("{:>5}  {}{}", u.id, u.name, if banned { "  (banned)" } else { "" });
+            }
+        }
+        cmd @ ("ban" | "unban") => {
+            let name = words.get(1).unwrap_or_else(|| usage());
+            let days: i64 = opt("--days").map(|s| s.parse().unwrap_or_else(|_| usage())).unwrap_or(0);
+            let done = if cmd == "ban" { open().ban(name, days, &opt("--reason").unwrap_or_default()) } else { open().set_banned(name, false) };
+            if done {
+                println!("{} {}{}", if cmd == "ban" { "banned" } else { "unbanned" }, name, if cmd == "ban" && days > 0 { format!(" for {} days", days) } else { String::new() });
+            } else {
+                no_account(name);
+            }
+        }
+        cmd @ ("mute" | "unmute") => {
+            let name = words.get(1).unwrap_or_else(|| usage());
+            let hours: i64 = if cmd == "unmute" { 0 } else { opt("--hours").map(|s| s.parse().unwrap_or_else(|_| usage())).unwrap_or(24) };
+            if open().mute(name, hours) {
+                println!("{} {}", if hours > 0 { format!("muted for {} hours:", hours) } else { "unmuted:".into() }, name);
+            } else {
+                no_account(name);
+            }
+        }
+        "admin" => {
+            let (Some(name), Some(on)) = (words.get(1), words.get(2)) else { usage() };
+            if open().set_admin(name, on == "on") {
+                println!("{} is {}an admin", name, if on == "on" { "" } else { "no longer " });
+            } else {
+                no_account(name);
+            }
+        }
+        "reports" => {
+            for r in open().reports(has("--all")) {
+                println!("#{}  {}  {} reported {}: {}{}", r["id"], stamp(r["created"].as_i64().unwrap_or(0)), r["by"].as_str().unwrap_or(""), r["about"].as_str().unwrap_or(""),
+                         r["reason"].as_str().unwrap_or(""), if r["done"] == true { "  (done)" } else { "" });
+                if !r["context"].as_str().unwrap_or("").is_empty() {
+                    println!("      in {}", r["context"].as_str().unwrap_or(""));
+                }
+                for line in r["chat"].as_str().unwrap_or("").lines() {
+                    println!("      | {}", line);
+                }
+            }
+        }
+        "report-done" => {
+            let id = words.get(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
+            if !open().report_done(id) {
+                eprintln!("no report #{}", id);
+                std::process::exit(1);
+            }
+            println!("report #{} done", id);
+        }
+        "maps" => {
+            let db = open();
+            for m in db.maps(0, true, "") {
+                if !has("--all") && m["status"] != "pending" {
+                    continue;
+                }
+                println!("#{}  {}  {} ({}) by {}, sent by {}  [{}]  {}: {}  {} KB", m["id"], m["status"].as_str().unwrap_or(""), m["name"].as_str().unwrap_or(""),
+                         m["folder"].as_str().unwrap_or(""), m["author"].as_str().unwrap_or(""), m["uploader"].as_str().unwrap_or(""), stamp(m["created"].as_i64().unwrap_or(0)),
+                         if m["permission"] == "author" { "made it themselves" } else { "the author allows it" }, m["note"].as_str().unwrap_or(""), m["bytes"].as_i64().unwrap_or(0) / 1024);
+            }
+        }
+        cmd @ ("approve-map" | "reject-map") => {
+            let id = words.get(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
+            let status = if cmd == "approve-map" { "approved" } else { "rejected" };
+            if !open().set_map_status(id, status, &opt("--note").unwrap_or_default()) {
+                eprintln!("no map #{}", id);
+                std::process::exit(1);
+            }
+            println!("map #{} {}", id, status);
+        }
+        // (0.6.0) the safety switches and the mods a lobby may pass on (src/safety.rs)
+        "signup" => {
+            let marker = data.join("open_signup");
+            match words.get(1).map(String::as_str) {
+                Some("open") => {
+                    std::fs::write(&marker, "").unwrap_or_else(|e| fail(&e.to_string()));
+                    println!("sign-up is open: no invite code needed (at most {} new accounts an address a day)", sc64_server::safety::SIGNUPS_PER_DAY);
+                }
+                Some("invite") => {
+                    let _ = std::fs::remove_file(&marker);
+                    println!("sign-up needs an invite code");
+                }
+                _ => println!("sign-up is {}", if sc64_server::safety::open_signup(&data) { "open" } else { "by invite code" }),
+            }
+        }
+        "shared-files" => {
+            let marker = data.join("shared_files_open");
+            match words.get(1).map(String::as_str) {
+                Some("open") => {
+                    std::fs::write(&marker, "").unwrap_or_else(|e| fail(&e.to_string()));
+                    println!("lobbies pass on any map or mod their host has (scripts that run on the joiners' computers)");
+                }
+                Some("approved") => {
+                    let _ = std::fs::remove_file(&marker);
+                    println!("lobbies pass on maps from the vault and approved mods only");
+                }
+                _ => println!("lobbies pass on {}", if sc64_server::safety::shared_files_open(&data) { "any map or mod" } else { "vault maps and approved mods only" }),
+            }
+        }
+        "approve-mod" => {
+            let what = words.get(1).cloned().unwrap_or_else(|| usage());
+            let (hash, name) = if std::path::Path::new(&what).is_file() {
+                let zip = std::fs::read(&what).unwrap_or_else(|e| fail(&e.to_string()));
+                let h = sc64_server::safety::content_hash(&zip).unwrap_or_else(|e| fail(&e));
+                (h, std::path::Path::new(&what).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+            } else {
+                let name = sc64_server::safety::mod_requests(&data).into_iter().find(|r| r.0 == what.to_ascii_lowercase()).map(|r| r.1).unwrap_or_default();
+                (what.to_ascii_lowercase(), name)
+            };
+            let name = opt("--name").unwrap_or(name);
+            sc64_server::safety::approve_mod(&data, &hash, &name).unwrap_or_else(|e| fail(&e));
+            let _ = std::fs::remove_file(data.join("mod_requests").join(format!("{}.zip", hash)));
+            let _ = std::fs::remove_file(data.join("mod_requests").join(format!("{}.txt", hash)));
+            println!("approved: {}  {}", hash, name);
+        }
+        "bad-names" => {
+            // (0.7.0: the accounts made before the cuss filter whose names it would refuse; an admin bans or keeps them)
+            let db = open();
+            let w = sc64_server::words::words(&data);
+            let names = db.user_names();
+            let caught: Vec<&String> = names.iter().filter(|n| w.bad_name(n)).collect();
+            println!("{} of {} names would be refused now{}", caught.len(), names.len(), if caught.is_empty() { "" } else { ":" });
+            for n in caught {
+                println!("  {}", n);
+            }
+        }
+        "mod-requests" => {
+            let list = sc64_server::safety::mod_requests(&data);
+            if list.is_empty() {
+                println!("no mod is waiting");
+            }
+            for (hash, name, bytes) in list {
+                println!("{}  {}  {} bytes  (the zip: {})", hash, name, bytes, data.join("mod_requests").join(format!("{}.zip", hash)).display());
+            }
+        }
+        "notice" => {
+            if has("--clear") {
+                sc64_server::more::write_notice(&data, None).unwrap_or_else(|e| fail(&e));
+                println!("the notice is taken away (the server stops showing it within 5 seconds)");
+            } else {
+                let text = words.get(1).cloned().unwrap_or_else(|| usage());
+                let minutes: i64 = opt("--minutes").map(|s| s.parse().unwrap_or_else(|_| usage())).unwrap_or(0);
+                let now = sc64_server::db::now();
+                let n = sc64_server::more::Notice { text, at: if minutes > 0 { now + minutes * 60 } else { 0 }, set: now };
+                sc64_server::more::write_notice(&data, Some(&n)).unwrap_or_else(|e| fail(&e));
+                println!("the notice is set (every launcher shows it within a minute): {}", n.line());
+            }
+        }
+        "reset-code" => {
+            let name = words.get(1).unwrap_or_else(|| usage());
+            match open().reset_code(name) {
+                Some(code) => println!("{} sets a new password with the code {} (good for a day, once): the launcher's sign-in, Forgot your password?", name, code),
+                None => no_account(name),
+            }
+        }
+        "crashes" => {
+            for c in open().crashes() {
+                println!("#{}  {}  {}  game {}  launcher {}  {} KB  {}", c["id"], stamp(c["created"].as_i64().unwrap_or(0)), c["by"].as_str().unwrap_or(""),
+                         c["build"].as_str().unwrap_or(""), c["launcher"].as_str().unwrap_or(""), c["size"].as_i64().unwrap_or(0) / 1024, c["note"].as_str().unwrap_or(""));
+            }
+        }
+        "crash" => {
+            let id: i64 = words.get(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
+            match std::fs::read_to_string(data.join("crashes").join(format!("{}.txt", id))) {
+                Ok(t) => print!("{}", t),
+                Err(_) => fail(&format!("no crash report #{}", id)),
+            }
+        }
+        "games" => {
+            let limit = opt("--limit").and_then(|s| s.parse().ok()).unwrap_or(20);
+            for g in open().games(None, limit) {
+                let armies: Vec<String> = g["armies"].as_array().cloned().unwrap_or_default().iter()
+                    .map(|a| format!("{}{}", a["name"].as_str().unwrap_or(""), if a["result"].as_str().unwrap_or("").is_empty() { String::new() } else { format!(" ({})", a["result"].as_str().unwrap_or("")) }))
+                    .collect();
+                println!("#{}  {}  {} on {}  {}  {}{}  {}", g["id"], stamp(g["started"].as_i64().unwrap_or(0)), g["name"].as_str().unwrap_or(""), g["map"].as_str().unwrap_or(""),
+                         g["status"].as_str().unwrap_or(""), if g["rated"] == true { "rated" } else { "unrated" },
+                         if g["why"].as_str().unwrap_or("").is_empty() { String::new() } else { format!(" ({})", g["why"].as_str().unwrap_or("")) }, armies.join(", "));
+            }
+        }
+        "keygen" => {
+            let path = PathBuf::from(words.get(1).unwrap_or_else(|| usage()));
+            if path.exists() {
+                eprintln!("{} exists: not written over", path.display());
+                std::process::exit(1);
+            }
+            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            std::fs::write(&path, hex(&key.to_bytes())).expect("the key file");
+            println!("public key {}", hex(&key.verifying_key().to_bytes()));
+        }
+        "sign" => {
+            // The update manifest's entry for a file: its size, SHA-256 and the key's signature over the statement
+            // "sc64-update\n<kind>\n<version>\n<sha256>\n<bytes>" (the launcher checks it: launcher/online update.rs)
+            let (Some(keyfile), Some(kind), Some(version), Some(file)) = (words.get(1), words.get(2), words.get(3), words.get(4)) else { usage() };
+            if kind != "launcher" && kind != "game" {
+                usage();
+            }
+            let bytes = unhex(std::fs::read_to_string(keyfile).expect("the key file").trim()).filter(|b| b.len() == 32).expect("a 32-byte key in hex");
+            let key = SigningKey::from_bytes(&bytes.try_into().unwrap());
+            let content = std::fs::read(file).expect("the file to sign");
+            let sha = hex(&<sha2::Sha256 as sha2::Digest>::digest(&content));
+            let statement = format!("sc64-update\n{}\n{}\n{}\n{}", kind, version, sha, content.len());
+            let name = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::json!({ "version": version, "file": name, "sha256": sha, "bytes": content.len(), "sig": hex(&key.sign(statement.as_bytes()).to_bytes()),
+                                    "notes": opt("--notes").unwrap_or_default() })
+            );
+        }
+        _ => usage(),
+    }
+}

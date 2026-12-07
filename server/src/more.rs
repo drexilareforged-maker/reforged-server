@@ -1,0 +1,720 @@
+// Server 0.4.0 (2026-12-01, the user: "Ratings. Player profiles and match history. Replay search and live replays. A
+// map vault, with community maps only and only where the authors allow it. ... A warning before maintenance. Chat
+// mute, report and ban. A status page."). The launchers' API, as api.rs (a token in "Authorization: Bearer"):
+//   GET  /api/v1/status                    (no sign-in) the server's state: players online, lobbies, games, versions
+//   GET  /status                           (no sign-in) the same as a page for a browser
+//   GET  /api/v1/players?q=&limit=         the best rated players, or names starting with q
+//   GET  /api/v1/players/{name}            a player's page: rating, record, factions, their last games
+//   GET  /api/v1/games?player=&limit=      the newest online games, or a player's (the match history)
+//   POST /api/v1/games/{game}/result {results: [{army, result, seq, name}], beats}
+//                                          (a player of it) what their game was told of each army; games.rs settles
+//   GET  /api/v1/live                      the games under way that can be watched (live::DELAY behind)
+//   POST /api/v1/live/{game}?offset=N[&end=1]   (a player of it) the next bytes of their game's replay file
+//   GET  /api/v1/live/{game}?from=N        bytes of its replay from N, as far as the delay allows (X-Live-Total,
+//                                          X-Live-Ended)
+//   GET  /api/v1/maps?q=                   the map vault: approved maps, and your own waiting ones
+//   POST /api/v1/maps?folder=&name=&author=&players=&size=&version=&description=&permission=author|allowed&note=
+//                                          a map's folder as a zip (vault.rs checks it); it waits for an admin
+//   GET  /api/v1/maps/{id}/file   GET|POST /api/v1/maps/{id}/preview (a PNG, the uploader's)
+//   POST /api/v1/reports {name, reason}    a player reported, with the lobby's last chat lines
+//   Admins (users.admin; `sc64-server admin NAME on`):
+//   GET  /api/v1/admin/reports[?all=1]     POST /api/v1/admin/reports/{id}/done
+//   POST /api/v1/admin/mute {name, hours}  POST /api/v1/admin/ban {name, days, reason}   POST /api/v1/admin/unban {name}
+//   POST /api/v1/admin/notice {text, minutes} or {clear: true}   the notice before maintenance, to everyone
+//   POST /api/v1/admin/maps/{id} {status: approved|rejected|pending, review}
+use crate::api::{auth, bad, clean, ApiError, Res};
+use crate::db::{hex, now};
+use crate::records::Army;
+use crate::App;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const LIVE_CHUNK: usize = 8 * 1024 * 1024;
+pub const REPORTS_PER_DAY: i64 = 10;
+
+pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
+    r.route("/api/v1/status", get(status))
+        .route("/status", get(status_page))
+        .route("/api/v1/players", get(players))
+        .route("/api/v1/players/{name}", get(player))
+        .route("/api/v1/games", get(games))
+        .route("/api/v1/games/{game}/result", post(game_result))
+        .route("/api/v1/live", get(live_list))
+        .route("/api/v1/live/{game}", get(live_get).post(live_post))
+        .route("/api/v1/maps", get(maps).post(map_upload).layer(DefaultBodyLimit::max(crate::vault::MAX_ZIP + 4096)))
+        .route("/api/v1/maps/{id}/file", get(map_file))
+        .route("/api/v1/maps/{id}/preview", get(map_preview).post(map_preview_upload))
+        .route("/api/v1/reports", post(report))
+        .route("/api/v1/admin/reports", get(admin_reports))
+        .route("/api/v1/admin/reports/{id}/done", post(admin_report_done))
+        .route("/api/v1/admin/mute", post(admin_mute))
+        .route("/api/v1/admin/ban", post(admin_ban))
+        .route("/api/v1/admin/unban", post(admin_unban))
+        .route("/api/v1/admin/notice", post(admin_notice))
+        .route("/api/v1/admin/maps/{id}", post(admin_map))
+}
+
+fn forbidden(msg: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, msg.into())
+}
+
+fn not_found(msg: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, msg.into())
+}
+
+fn bytes_response(content_type: &str, bytes: Vec<u8>, extra: &[(&str, String)]) -> Response {
+    let mut r = (StatusCode::OK, Body::from(bytes)).into_response();
+    r.headers_mut().insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    for (k, v) in extra {
+        if let (Ok(k), Ok(v)) = (header::HeaderName::from_bytes(k.as_bytes()), v.parse()) {
+            r.headers_mut().insert(k, v);
+        }
+    }
+    r
+}
+
+// --- the notice before maintenance: <data>/notice.json, written by `sc64-server notice` or an admin ---
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Notice {
+    pub text: String,
+    /// When the maintenance begins (seconds since 1970); 0: no time given
+    #[serde(default)]
+    pub at: i64,
+    pub set: i64,
+}
+
+impl Notice {
+    /// Shown until five minutes after its time; one without a time for six hours
+    pub fn active(&self) -> bool {
+        if self.at > 0 {
+            now() < self.at + 300
+        } else {
+            now() < self.set + 6 * 3600
+        }
+    }
+
+    /// The text players see: "Server maintenance in 10 minutes: ..."
+    pub fn line(&self) -> String {
+        if self.at > 0 {
+            let left = self.at - now();
+            if left > 60 {
+                format!("Server maintenance in {} minutes: {}", (left + 59) / 60, self.text)
+            } else if left > 0 {
+                format!("Server maintenance in less than a minute: {}", self.text)
+            } else {
+                format!("Server maintenance now: {}", self.text)
+            }
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
+pub fn notice_file(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("notice.json")
+}
+
+/// The notice written (None: taken away). The running server reads it within five seconds.
+pub fn write_notice(data: &std::path::Path, n: Option<&Notice>) -> Result<(), String> {
+    let f = notice_file(data);
+    match n {
+        Some(n) => std::fs::write(&f, serde_json::to_string_pretty(n).unwrap()).map_err(|e| format!("{}: {}", f.display(), e)),
+        None => match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {}", f.display(), e)),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// notice.json read again; a new one is said in every open lobby at once.
+pub fn reload_notice(app: &App) {
+    let n: Option<Notice> = std::fs::read_to_string(notice_file(&app.data)).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let mut kept = app.notice.lock().unwrap();
+    if *kept == n {
+        return;
+    }
+    *kept = n.clone();
+    drop(kept);
+    if let Some(n) = n.filter(Notice::active) {
+        println!("sc64-server: the notice: {}", n.line());
+        let mut l = app.lobbies.lock().unwrap();
+        for lobby in l.map.values_mut().filter(|x| !x.closed) {
+            lobby.push_text("notice", None, Some(n.line()));
+        }
+    }
+}
+
+pub fn notice_json(app: &App) -> Value {
+    match app.notice.lock().unwrap().clone().filter(Notice::active) {
+        Some(n) => json!({ "text": n.text, "line": n.line(), "at": n.at, "in_seconds": if n.at > 0 { (n.at - now()).max(0) } else { -1 } }),
+        None => Value::Null,
+    }
+}
+
+// --- the lobby's players' ratings (api.rs's answers carry them) ---
+
+/// Each member of a lobby's detail given their rating (and the lobby list's host theirs).
+pub fn rate_lobby(app: &App, v: &mut Value) {
+    if v.is_null() {
+        return;
+    }
+    let db = app.db.lock().unwrap();
+    if let Some(list) = v.get_mut("members").and_then(Value::as_array_mut) {
+        for m in list {
+            if let Some(id) = m["id"].as_i64() {
+                let (r, rated) = db.rating(id);
+                m["rating"] = json!(r.shown());
+                m["rated"] = json!(rated);
+            }
+        }
+    }
+}
+
+pub fn rate_list(app: &App, list: &mut [Value]) {
+    let db = app.db.lock().unwrap();
+    for x in list {
+        if let Some(u) = x["host"].as_str().and_then(|h| db.user_id(h)) {
+            let (r, rated) = db.rating(u.id);
+            x["host_rating"] = json!(r.shown());
+            x["host_rated"] = json!(rated);
+        }
+    }
+}
+
+// --- the match history: a game recorded as it begins, settled from its players' reports ---
+
+/// The host's game began the battle (api.rs launched): the game and its armies as the lobby set them.
+pub fn record_game_start(app: &App, lobby_id: u64) {
+    let (game, name, map, armies, mods, resumed) = {
+        let l = app.lobbies.lock().unwrap();
+        let Some(lobby) = l.map.get(&lobby_id) else { return };
+        let Some(s) = &lobby.setup else { return };
+        let names: HashMap<i64, String> = lobby.launch_members.iter().map(|u| (u.id, u.name.clone())).collect();
+        let armies: Vec<Army> = s
+            .slots
+            .iter()
+            .filter(|x| matches!(x.kind, crate::setup::Kind::Player | crate::setup::Kind::Ai))
+            .enumerate()
+            .map(|(i, x)| {
+                let user = if x.kind == crate::setup::Kind::Player { x.user } else { None };
+                let ai = if x.kind == crate::setup::Kind::Ai { x.ai.clone() } else if user.is_none() { "reforged".to_string() } else { String::new() };
+                let name = user.and_then(|u| names.get(&u).cloned()).unwrap_or_else(|| if x.seat_name.is_empty() { format!("AI: {}", ai) } else { x.seat_name.clone() });
+                Army { army: i as i64 + 1, user_id: user, name, ai, team: x.team as i64, faction: x.faction as i64 }
+            })
+            .collect();
+        (lobby.game.clone(), lobby.name.clone(), s.map.clone(), armies, s.mods.len() as i64, s.is_resume())
+    };
+    if let Some(id) = app.db.lock().unwrap().game_start(&game, &name, &map, &armies, mods, resumed) {
+        println!("sc64-server: game {} ({}) began: {} armies", id, name, armies.len());
+    }
+}
+
+#[derive(Deserialize)]
+struct ResultReport {
+    results: Value,
+    #[serde(default)]
+    beats: i64,
+}
+
+async fn game_result(State(app): State<Arc<App>>, headers: HeaderMap, Path(game): Path<String>, Json(b): Json<ResultReport>) -> Res {
+    let user = auth(&app, &headers)?;
+    if b.results.to_string().len() > 16 * 1024 {
+        return Err(bad("That report is too large."));
+    }
+    let db = app.db.lock().unwrap();
+    let g = db.game_by_key(&game).ok_or_else(|| not_found("No such online game."))?;
+    if !db.game_armies(g.id).iter().any(|(a, ..)| a.user_id == Some(user.id)) {
+        return Err(forbidden("You didn't play in that game."));
+    }
+    db.add_game_report(g.id, user.id, &b.results, b.beats.max(0));
+    if let Some(line) = crate::games::settle(&db, g.id, false, false) {
+        println!("sc64-server: {}", line);
+    }
+    let g = db.game(g.id).unwrap();
+    Ok(Json(json!({ "status": g.status, "rated": g.rated, "why": g.why })))
+}
+
+async fn games(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
+    auth(&app, &headers)?;
+    let limit = q.get("limit").and_then(|s| s.parse::<i64>().ok()).unwrap_or(50).clamp(1, 200);
+    let db = app.db.lock().unwrap();
+    let who = match q.get("player").filter(|p| !p.is_empty()) {
+        Some(p) => Some(db.user_id(p).ok_or_else(|| not_found("No player has that name."))?.id),
+        None => None,
+    };
+    Ok(Json(json!({ "games": db.games(who, limit) })))
+}
+
+async fn players(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
+    auth(&app, &headers)?;
+    let limit = q.get("limit").and_then(|s| s.parse::<i64>().ok()).unwrap_or(100).clamp(1, 200);
+    let search = clean(q.get("q").map(String::as_str).unwrap_or(""), 20);
+    Ok(Json(json!({ "players": app.db.lock().unwrap().leaderboard(&search, limit) })))
+}
+
+async fn player(State(app): State<Arc<App>>, headers: HeaderMap, Path(name): Path<String>) -> Res {
+    let me = auth(&app, &headers)?;
+    let db = app.db.lock().unwrap();
+    let mut p = db.profile(&name).ok_or_else(|| not_found("No player has that name."))?;
+    let id = p["id"].as_i64().unwrap_or(0);
+    if !(db.is_admin(me.id) || id == me.id) {
+        for k in ["muted_until", "banned"] {
+            p.as_object_mut().unwrap().remove(k);
+        }
+    }
+    p["recent"] = json!(db.games(Some(id), 20));
+    p["you"] = json!(id == me.id);
+    drop(db);
+    p["online"] = json!(app.seen.lock().unwrap().get(&id).map_or(false, |t| t.0.elapsed() < Duration::from_secs(120)));
+    p["in_lobby"] = json!(app.lobbies.lock().unwrap().lobby_of(id).is_some());
+    Ok(Json(p))
+}
+
+// --- live replays ---
+
+async fn live_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+    auth(&app, &headers)?;
+    let l = app.live.lock().unwrap();
+    Ok(Json(json!({ "live": l.list(), "delay": l.delay.as_secs() })))
+}
+
+async fn live_post(State(app): State<Arc<App>>, headers: HeaderMap, Path(game): Path<String>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
+    let user = auth(&app, &headers)?;
+    if body.len() > LIVE_CHUNK {
+        return Err(bad("Send a live replay in smaller parts."));
+    }
+    let offset: usize = q.get("offset").and_then(|s| s.parse().ok()).ok_or_else(|| bad("Say where the bytes start (offset)."))?;
+    let end = q.get("end").map_or(false, |v| v == "1");
+    // (a player of a game under way: its lobby, with them in it when it started)
+    let about = {
+        let l = app.lobbies.lock().unwrap();
+        let lobby = l.map.values().find(|x| x.game == game).ok_or_else(|| not_found("That game isn't under way."))?;
+        if !lobby.launch_members.iter().any(|m| m.id == user.id) {
+            return Err(forbidden("You aren't in that game."));
+        }
+        let map = lobby.setup.as_ref().map(|s| s.map.clone()).unwrap_or_else(|| lobby.map.clone());
+        (lobby.name.clone(), map, lobby.launch_members.iter().map(|m| m.name.clone()).collect::<Vec<_>>())
+    };
+    if offset == 0 && body.len() >= 32 && !body.windows(17).take(64).any(|w| w == b"Supreme Commander") {
+        return Err(bad("That isn't a Forged Alliance replay."));
+    }
+    let n = app.live.lock().unwrap().append(&game, user.id, offset, &body, end, move || about).map_err(bad)?;
+    Ok(Json(json!({ "have": n })))
+}
+
+async fn live_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(game): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response, ApiError> {
+    let user = auth(&app, &headers)?;
+    let from: usize = q.get("from").and_then(|s| s.parse().ok()).unwrap_or(0);
+    // (0.5.0: a player of that battle coming back into it gets all of it, with no delay: they were in it)
+    let rejoining = q.get("rejoin").map_or(false, |v| v == "1") && app.lobbies.lock().unwrap().was_in_game(&game, user.id);
+    let l = app.live.lock().unwrap();
+    let (mut avail, mut done) = l.available(&game).ok_or_else(|| not_found("That game isn't live (it may have ended a while ago: its replay is in the vault)."))?;
+    let s = &l.streams[&game];
+    if rejoining {
+        avail = s.data.len();
+        done = s.ended.is_some();
+    }
+    let to = avail.min(from.saturating_add(LIVE_CHUNK));
+    let bytes = if from < to { s.data[from..to].to_vec() } else { Vec::new() };
+    let ended = done && to >= avail;
+    Ok(bytes_response("application/octet-stream", bytes, &[("x-live-total", avail.to_string()), ("x-live-ended", (ended as u8).to_string()), ("x-live-next", to.max(from).to_string()),
+        ("x-live-sender", s.sender.to_string())]))
+}
+
+// --- the map vault ---
+
+async fn maps(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
+    let user = auth(&app, &headers)?;
+    let db = app.db.lock().unwrap();
+    let admin = db.is_admin(user.id);
+    let list = db.maps(user.id, admin, q.get("q").map(String::as_str).unwrap_or(""));
+    Ok(Json(json!({ "maps": list, "admin": admin })))
+}
+
+async fn map_upload(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
+    let user = auth(&app, &headers)?;
+    let get = |k: &str, max: usize| clean(q.get(k).map(String::as_str).unwrap_or(""), max);
+    let folder = get("folder", 60);
+    if !crate::vault::valid_folder(&folder) {
+        return Err(bad("A map's folder name is letters, digits, spaces, _ - and ."));
+    }
+    if crate::vault::an_original_map(&folder) {
+        return Err(bad("That's one of the original game's maps: every player has those already, and they aren't ours to pass on."));
+    }
+    let permission = get("permission", 20);
+    let note = get("note", 300);
+    if permission != "author" && permission != "allowed" {
+        return Err(bad("Say whether you made this map or its author allows sharing it."));
+    }
+    if permission == "allowed" && note.len() < 4 {
+        return Err(bad("Say where its author allows sharing it (a link, or their words)."));
+    }
+    let author = get("author", 60);
+    if author.is_empty() {
+        return Err(bad("Name the map's author."));
+    }
+    if body.len() > crate::vault::MAX_ZIP {
+        return Err(bad("That map is too large for the vault (64 MB at most)."));
+    }
+    let files = crate::vault::check_map_zip(&body, &folder).map_err(bad)?;
+    let num = |k: &str| q.get(k).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let sha = hex(&Sha256::digest(&body));
+    let id = {
+        let db = app.db.lock().unwrap();
+        if db.maps_today(user.id) >= crate::vault::MAPS_PER_DAY {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "That's the day's limit of maps for your account.".into()));
+        }
+        let name = get("name", 80);
+        db.add_map(&folder, if name.is_empty() { &folder } else { &name }, &author, &get("description", 1000), num("players").clamp(0, 16), &get("size", 20),
+                   num("version").max(1), user.id, &permission, &note, body.len() as i64, &sha)
+            .map_err(bad)?
+    };
+    let dir = app.data.join("maps");
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{}.zip", id)), &body)) {
+        let _ = app.db.lock().unwrap().set_map_status(id, "rejected", "not kept: the server couldn't write it");
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("The map couldn't be kept: {}", e)));
+    }
+    println!("sc64-server: {} put map {} ({}, {} files, {} bytes) in the vault: waits for an admin", user.name, id, folder, files, body.len());
+    Ok(Json(json!({ "id": id, "status": "pending" })))
+}
+
+fn map_for(app: &App, user_id: i64, id: i64) -> Result<Value, ApiError> {
+    let db = app.db.lock().unwrap();
+    let m = db.map(id).ok_or_else(|| not_found("No such map in the vault."))?;
+    if m["status"] != "approved" && m["uploader_id"].as_i64() != Some(user_id) && !db.is_admin(user_id) {
+        return Err(not_found("No such map in the vault."));
+    }
+    Ok(m)
+}
+
+async fn map_file(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Response, ApiError> {
+    let user = auth(&app, &headers)?;
+    let m = map_for(&app, user.id, id)?;
+    let bytes = std::fs::read(app.data.join("maps").join(format!("{}.zip", id))).map_err(|_| not_found("That map's file is missing."))?;
+    app.db.lock().unwrap().map_downloaded(id);
+    Ok(bytes_response("application/zip", bytes, &[("content-disposition", format!("attachment; filename=\"{}.zip\"", m["folder"].as_str().unwrap_or("map")))]))
+}
+
+async fn map_preview(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Response, ApiError> {
+    let user = auth(&app, &headers)?;
+    map_for(&app, user.id, id)?;
+    let bytes = std::fs::read(app.data.join("maps").join(format!("{}.png", id))).map_err(|_| not_found("That map has no preview."))?;
+    Ok(bytes_response("image/png", bytes, &[]))
+}
+
+async fn map_preview_upload(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>, body: Bytes) -> Res {
+    let user = auth(&app, &headers)?;
+    let m = map_for(&app, user.id, id)?;
+    if m["uploader_id"].as_i64() != Some(user.id) {
+        return Err(forbidden("Only the map's uploader sends its preview."));
+    }
+    if body.len() > 2 * 1024 * 1024 || !body.starts_with(b"\x89PNG") {
+        return Err(bad("A preview is a PNG of 2 MB at most."));
+    }
+    std::fs::write(app.data.join("maps").join(format!("{}.png", id)), &body).map_err(|e| bad(e.to_string()))?;
+    app.db.lock().unwrap().set_map_preview(id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- reports, and the admins' tools ---
+
+#[derive(Deserialize)]
+struct Report {
+    name: String,
+    reason: String,
+}
+
+async fn report(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Report>) -> Res {
+    let user = auth(&app, &headers)?;
+    let reason = clean(&b.reason, 500);
+    if reason.len() < 3 {
+        return Err(bad("Say what happened."));
+    }
+    let about = app.db.lock().unwrap().user_id(b.name.trim()).ok_or_else(|| not_found("No player has that name."))?;
+    if about.id == user.id {
+        return Err(bad("That's you."));
+    }
+    // (what was said lately in the lobby the reporter is in, or the one the reported player is in)
+    let (context, chat) = {
+        let l = app.lobbies.lock().unwrap();
+        let lobby = l.lobby_of(user.id).or_else(|| l.lobby_of(about.id)).and_then(|id| l.map.get(&id));
+        match lobby {
+            Some(x) => {
+                let lines: Vec<String> = x.events.iter().filter(|e| e.kind == "chat").rev().take(30).collect::<Vec<_>>().into_iter().rev()
+                    .map(|e| format!("{}: {}", e.user.as_ref().map(|u| u.name.as_str()).unwrap_or("?"), e.text.as_deref().unwrap_or(""))).collect();
+                (format!("lobby {} ({})", x.id, x.name), lines.join("\n"))
+            }
+            None => (String::new(), String::new()),
+        }
+    };
+    let db = app.db.lock().unwrap();
+    if db.reports_today(user.id) >= REPORTS_PER_DAY {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "That's the day's limit of reports for your account.".into()));
+    }
+    let id = db.add_report(user.id, about.id, &reason, &context, &chat);
+    println!("sc64-server: {} reported {} (report {})", user.name, about.name, id);
+    Ok(Json(json!({ "id": id })))
+}
+
+fn admin(app: &App, headers: &HeaderMap) -> Result<crate::db::User, ApiError> {
+    let user = auth(app, headers)?;
+    if !app.db.lock().unwrap().is_admin(user.id) {
+        return Err(forbidden("That's for the server's admins."));
+    }
+    Ok(user)
+}
+
+async fn admin_reports(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
+    admin(&app, &headers)?;
+    Ok(Json(json!({ "reports": app.db.lock().unwrap().reports(q.get("all").map_or(false, |v| v == "1")) })))
+}
+
+async fn admin_report_done(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Res {
+    admin(&app, &headers)?;
+    if !app.db.lock().unwrap().report_done(id) {
+        return Err(not_found("No such report."));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct Mute {
+    name: String,
+    #[serde(default)]
+    hours: i64,
+}
+
+async fn admin_mute(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Mute>) -> Res {
+    let who = admin(&app, &headers)?;
+    if !app.db.lock().unwrap().mute(b.name.trim(), b.hours.clamp(0, 24 * 365)) {
+        return Err(not_found("No player has that name."));
+    }
+    println!("sc64-server: {} muted {} for {} hours", who.name, b.name.trim(), b.hours);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct Ban {
+    name: String,
+    #[serde(default)]
+    days: i64,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn admin_ban(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Ban>) -> Res {
+    let who = admin(&app, &headers)?;
+    let name = b.name.trim();
+    let target = app.db.lock().unwrap().user_id(name).ok_or_else(|| not_found("No player has that name."))?;
+    if target.id == who.id {
+        return Err(bad("That's you."));
+    }
+    app.db.lock().unwrap().ban(name, b.days.clamp(0, 3650), &clean(&b.reason, 300));
+    // (out of any lobby at once)
+    {
+        let mut l = app.lobbies.lock().unwrap();
+        if let Some(id) = l.lobby_of(target.id) {
+            l.leave(id, target.id);
+        }
+    }
+    println!("sc64-server: {} banned {} ({})", who.name, name, if b.days > 0 { format!("{} days", b.days) } else { "for good".into() });
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct Named {
+    name: String,
+}
+
+async fn admin_unban(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Named>) -> Res {
+    admin(&app, &headers)?;
+    if !app.db.lock().unwrap().set_banned(b.name.trim(), false) {
+        return Err(not_found("No player has that name."));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct NoticeIn {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    minutes: i64,
+    #[serde(default)]
+    clear: bool,
+}
+
+async fn admin_notice(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<NoticeIn>) -> Res {
+    admin(&app, &headers)?;
+    if b.clear {
+        write_notice(&app.data, None).map_err(bad)?;
+    } else {
+        let text = clean(&b.text, 300);
+        if text.is_empty() {
+            return Err(bad("Say what's happening."));
+        }
+        let n = Notice { text, at: if b.minutes > 0 { now() + b.minutes * 60 } else { 0 }, set: now() };
+        write_notice(&app.data, Some(&n)).map_err(bad)?;
+    }
+    reload_notice(&app);
+    Ok(Json(json!({ "notice": notice_json(&app) })))
+}
+
+#[derive(Deserialize)]
+struct Review {
+    status: String,
+    #[serde(default)]
+    review: String,
+}
+
+async fn admin_map(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<Review>) -> Res {
+    let who = admin(&app, &headers)?;
+    if !["approved", "rejected", "pending"].contains(&b.status.as_str()) {
+        return Err(bad("A map is approved, rejected or pending."));
+    }
+    if !app.db.lock().unwrap().set_map_status(id, &b.status, &clean(&b.review, 300)) {
+        return Err(not_found("No such map in the vault."));
+    }
+    println!("sc64-server: {} set map {} {}", who.name, id, b.status);
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- the status page ---
+
+pub fn status_json(app: &App) -> Value {
+    let counts = app.db.lock().unwrap().counts();
+    let (mut lobbies, mut in_lobbies, mut running, mut in_games) = (0, 0, 0, 0);
+    {
+        let l = app.lobbies.lock().unwrap();
+        for x in l.map.values().filter(|x| !x.closed) {
+            if x.in_game {
+                running += 1;
+                in_games += x.members.len();
+            } else {
+                lobbies += 1;
+                in_lobbies += x.members.len();
+            }
+        }
+    }
+    let online = app.seen.lock().unwrap().values().filter(|t| t.0.elapsed() < Duration::from_secs(120)).count();
+    let live = app.live.lock().unwrap().list().len();
+    let manifest: Value = std::fs::read_to_string(app.data.join("files").join("manifest.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let (forwarded, dropped) = {
+        let s = app.relay_stats.lock().unwrap();
+        (s.forwarded, s.dropped)
+    };
+    json!({
+        "server": "SupCom 64", "version": env!("CARGO_PKG_VERSION"), "up_seconds": app.started.elapsed().as_secs(), "time": now(),
+        "online": online, "lobbies": lobbies, "in_lobbies": in_lobbies, "games_running": running, "in_games": in_games, "live": live,
+        "counts": counts, "launcher": manifest["launcher"]["version"], "game": manifest["game"]["version"],
+        "relay": { "forwarded": forwarded, "dropped": dropped }, "notice": notice_json(app),
+    })
+}
+
+async fn status(State(app): State<Arc<App>>) -> Res {
+    Ok(Json(status_json(&app)))
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+async fn status_page(State(app): State<Arc<App>>) -> Html<String> {
+    let s = status_json(&app);
+    let n = |v: &Value| v.as_i64().map(|x| x.to_string()).unwrap_or_else(|| "?".into());
+    let up = s["up_seconds"].as_u64().unwrap_or(0);
+    let up = if up >= 86400 { format!("{} days {} hours", up / 86400, up % 86400 / 3600) } else { format!("{} hours {} minutes", up / 3600, up % 3600 / 60) };
+    let notice = s["notice"]["line"].as_str().map(|t| format!("<div class=\"notice\">{}</div>", esc(t))).unwrap_or_default();
+    let row = |k: &str, v: String| format!("<tr><th>{}</th><td>{}</td></tr>", k, esc(&v));
+    let c = &s["counts"];
+    Html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta http-equiv=\"refresh\" content=\"30\"><title>Supreme Commander Reforged · server status</title>
+<style>body{{font:15px system-ui,sans-serif;background:#0b0f17;color:#dfe7f2;margin:0;padding:32px}}h1{{font-size:20px;letter-spacing:.08em;text-transform:uppercase;color:#7fd7ff}}
+.up{{display:inline-block;padding:3px 10px;border-radius:3px;background:#173d2a;color:#7dffb2;font-weight:600}}table{{border-collapse:collapse;margin-top:18px;min-width:340px}}
+th{{text-align:left;font-weight:500;color:#8fa1b8;padding:6px 24px 6px 0}}td{{padding:6px 0;font-variant-numeric:tabular-nums}}.notice{{margin-top:16px;padding:10px 14px;background:#3d3417;color:#ffe08a;border-left:3px solid #ffd24a}}
+p{{color:#6f7f95;font-size:12.5px;margin-top:22px}}</style></head><body>
+<h1>Supreme Commander Reforged · server</h1><span class=\"up\">Up</span>{}
+<table>{}{}{}{}{}{}{}{}{}{}</table>
+<p>An unofficial fan project. This page updates itself every 30 seconds. Server {} · up {}.</p></body></html>",
+        notice,
+        row("Players online", n(&s["online"])),
+        row("In lobbies", format!("{} in {} lobb{}", n(&s["in_lobbies"]), n(&s["lobbies"]), if s["lobbies"] == 1 { "y" } else { "ies" })),
+        row("In battle", format!("{} in {} game{}", n(&s["in_games"]), n(&s["games_running"]), if s["games_running"] == 1 { "" } else { "s" })),
+        row("Live replays", n(&s["live"])),
+        row("Games played", format!("{} ({} today, {} rated)", n(&c["games"]), n(&c["games_today"]), n(&c["rated_games"]))),
+        row("Accounts", n(&c["accounts"])),
+        row("Replays in the vault", n(&c["replays"])),
+        row("Maps in the vault", n(&c["maps"])),
+        row("Launcher", s["launcher"].as_str().unwrap_or("?").to_string()),
+        row("Game build", s["game"].as_str().unwrap_or("?").to_string()),
+        esc(s["version"].as_str().unwrap_or("")),
+        up,
+    ))
+}
+
+// --- once a minute, and once at the start ---
+
+/// The games no longer running settled, and live streams done with let go.
+pub fn sweep_minute(app: &App) {
+    let running: BTreeSet<String> = app.lobbies.lock().unwrap().map.values().filter(|l| l.in_game && !l.closed && !l.members.is_empty()).map(|l| l.game.clone()).collect();
+    for line in crate::games::sweep(&app.db.lock().unwrap(), &running) {
+        println!("sc64-server: {}", line);
+    }
+    app.live.lock().unwrap().sweep();
+    app.seen.lock().unwrap().retain(|_, t| t.0.elapsed() < Duration::from_secs(3600));
+}
+
+/// The vault's replays put in by a server before 0.4.0 given their length (read from their files once).
+pub fn backfill_replay_lengths(app: &App) {
+    let db = app.db.lock().unwrap();
+    let ids = db.replays_without_beats();
+    let mut done = 0;
+    for id in ids {
+        if let Ok(bytes) = std::fs::read(app.data.join("replays").join(format!("{}.SCFAReplay", id))) {
+            if let Ok(h) = sc64_replay::header(&bytes) {
+                let beats = sc64_replay::stream(&bytes, h.stream_offset).beats as i64;
+                if beats > 0 {
+                    db.set_replay_beats(id, beats);
+                    done += 1;
+                }
+            }
+        }
+    }
+    if done > 0 {
+        println!("sc64-server: {} older replays given their length", done);
+    }
+}
+
+/// A signed-in call: who is online, and (every five minutes at most) their last visit kept.
+pub fn heard_from(app: &App, user_id: i64) {
+    let first_in_a_while = {
+        let mut seen = app.seen.lock().unwrap();
+        let now = Instant::now();
+        let mut due = false;
+        let e = seen.entry(user_id).or_insert_with(|| {
+            due = true;
+            (now, now)
+        });
+        e.0 = now;
+        if !due && e.1.elapsed() > Duration::from_secs(300) {
+            e.1 = now;
+            due = true;
+        }
+        due
+    };
+    if first_in_a_while {
+        app.db.lock().unwrap().touch(user_id);
+    }
+}

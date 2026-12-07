@@ -1,0 +1,177 @@
+// The SupCom 64 server (step 6, 2026-11-30). See api.rs for the launchers' API and relay.rs for the games' traffic.
+// 0.4.0 (2026-12-01): more.rs (players, ratings, the match history, live replays, the map vault, reports and admins,
+// the notice before maintenance, the status page), with records.rs, games.rs, ratings.rs, live.rs and vault.rs.
+pub mod api;
+pub mod chat;
+pub mod db;
+pub mod games;
+pub mod live;
+pub mod lobby;
+pub mod more;
+pub mod ratings;
+pub mod records;
+pub mod relay;
+pub mod safety;
+pub mod setup;
+pub mod social;
+pub mod vault;
+pub mod words;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct App {
+    pub db: Mutex<db::Db>,
+    pub lobbies: Arc<Mutex<lobby::Lobbies>>,
+    pub data: PathBuf,
+    pub relay_port: u16,
+    pub tries: Mutex<HashMap<String, Vec<Instant>>>,
+    /// (0.6.0) New accounts made from each address in the last day (src/safety.rs)
+    pub signups: Mutex<HashMap<String, Vec<Instant>>>,
+    pub relay_stats: Arc<Mutex<relay::Stats>>,
+    /// Who was heard from when (signed-in calls): the players online, for the status page
+    pub seen: Mutex<HashMap<i64, (Instant, Instant)>>,
+    pub live: Mutex<live::Live>,
+    pub started: Instant,
+    /// The notice before maintenance (<data>/notice.json), as last read
+    pub notice: Mutex<Option<more::Notice>>,
+    /// (0.5.0) The 1v1 queue
+    pub queue: Mutex<social::Queue>,
+    /// (0.7.0) The chat's newest line, watched by the launchers' long polls (src/chat.rs)
+    pub chat_tx: tokio::sync::watch::Sender<i64>,
+    /// (0.7.0) Each player's chat lines in the last minute (at most 5 in 10 seconds, 20 a minute)
+    pub chat_sent: Mutex<HashMap<i64, Vec<Instant>>>,
+}
+
+pub fn hash_password(password: &str) -> String {
+    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
+    let salt = SaltString::generate(&mut OsRng);
+    argon2::Argon2::default().hash_password(password.as_bytes(), &salt).map(|h| h.to_string()).unwrap_or_default()
+}
+
+pub fn verify_password(password: &str, hash: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    PasswordHash::new(hash).map(|h| argon2::Argon2::default().verify_password(password.as_bytes(), &h).is_ok()).unwrap_or(false)
+}
+
+/// The server's own certificate (<data>/tls): made on its first start, kept after. The launcher pins its SHA-256
+/// (no domain name or certificate authority needed). Returns (cert PEM, key PEM, SHA-256 of the cert's DER, hex).
+pub fn tls_identity(data: &Path) -> Result<(Vec<u8>, Vec<u8>, String), String> {
+    let dir = data.join("tls");
+    let (cert, key, sha) = (dir.join("cert.pem"), dir.join("key.pem"), dir.join("cert.sha256"));
+    if !(cert.is_file() && key.is_file() && sha.is_file()) {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let made = rcgen::generate_simple_self_signed(vec!["sc64-server".to_string()]).map_err(|e| e.to_string())?;
+        let fingerprint = db::hex(&<sha2::Sha256 as sha2::Digest>::digest(made.cert.der()));
+        std::fs::write(&cert, made.cert.pem()).map_err(|e| e.to_string())?;
+        std::fs::write(&key, made.key_pair.serialize_pem()).map_err(|e| e.to_string())?;
+        std::fs::write(&sha, &fingerprint).map_err(|e| e.to_string())?;
+        println!("sc64-server: made a new certificate in {}", dir.display());
+    }
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {}", p.display(), e));
+    Ok((read(&cert)?, read(&key)?, String::from_utf8_lossy(&read(&sha)?).trim().to_string()))
+}
+
+pub struct Config {
+    pub data: PathBuf,
+    pub http: SocketAddr,
+    pub relay: SocketAddr,
+    /// Plain HTTP instead of HTTPS (tests on this PC only).
+    pub plain: bool,
+    /// How far behind live replays are (None: live::DELAY)
+    pub live_delay: Option<Duration>,
+}
+
+pub struct Running {
+    pub http: SocketAddr,
+    pub relay: SocketAddr,
+    pub fingerprint: String,
+}
+
+/// Starts the server on the current Tokio runtime and returns where it listens; it runs until the runtime ends.
+pub async fn start(cfg: Config) -> Result<Running, String> {
+    let db = db::Db::open(&cfg.data)?;
+    let relay_socket = Arc::new(tokio::net::UdpSocket::bind(cfg.relay).await.map_err(|e| format!("the relay's port {}: {}", cfg.relay, e))?);
+    let relay_addr = relay_socket.local_addr().map_err(|e| e.to_string())?;
+    let lobbies = Arc::new(Mutex::new(lobby::Lobbies::default()));
+    let stats = Arc::new(Mutex::new(relay::Stats::default()));
+    let mut live = live::Live::default();
+    if let Some(d) = cfg.live_delay {
+        live.delay = d;
+    }
+    let app = Arc::new(App {
+        db: Mutex::new(db),
+        lobbies: lobbies.clone(),
+        data: cfg.data.clone(),
+        relay_port: relay_addr.port(),
+        tries: Mutex::new(HashMap::new()),
+        signups: Mutex::new(HashMap::new()),
+        relay_stats: stats.clone(),
+        seen: Mutex::new(HashMap::new()),
+        live: Mutex::new(live),
+        started: Instant::now(),
+        notice: Mutex::new(None),
+        queue: Mutex::new(social::Queue::default()),
+        chat_tx: tokio::sync::watch::channel(0i64).0,
+        chat_sent: Mutex::new(HashMap::new()),
+    });
+    more::backfill_replay_lengths(&app);
+    // (0.6.0) old replays let go, at the start and every six hours (src/safety.rs)
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            loop {
+                let (n, lines) = { let db = app.db.lock().unwrap(); (safety::prune_replays(&db.conn, &app.data), chat::prune(&db.conn)) };
+                if lines > 0 {
+                    println!("sc64-server: {} old chat lines let go", lines);
+                }
+                if n > 0 {
+                    println!("sc64-server: {} old replays let go", n);
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
+    tokio::spawn(relay::run(relay_socket, lobbies.clone(), stats));
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut beat = 0u64;
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                beat += 1;
+                app.lobbies.lock().unwrap().sweep();
+                more::reload_notice(&app);
+                social::match_queue(&app);
+                if beat % 12 == 0 {
+                    more::sweep_minute(&app);
+                }
+            }
+        });
+    }
+    let router = api::router(app);
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    let listener = std::net::TcpListener::bind(cfg.http).map_err(|e| format!("the API's port {}: {}", cfg.http, e))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let http_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let fingerprint = if cfg.plain {
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, service).await;
+        });
+        String::new()
+    } else {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (cert, key, fingerprint) = tls_identity(&cfg.data)?;
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert, key).await.map_err(|e| format!("the certificate: {}", e))?;
+        let server = axum_server::from_tcp_rustls(listener, tls);
+        tokio::spawn(async move {
+            let _ = server.serve(service).await;
+        });
+        fingerprint
+    };
+    Ok(Running { http: http_addr, relay: relay_addr, fingerprint })
+}

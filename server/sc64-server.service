@@ -1,0 +1,21 @@
+# /etc/systemd/system/sc64-server.service: the SupCom 64 server (server/README.md)
+[Unit]
+Description=SupCom 64 server (accounts, lobbies, relay, replay vault, updates)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sc64
+Group=sc64
+ExecStart=/usr/local/bin/sc64-server serve --data /var/lib/sc64/data --http 0.0.0.0:16500 --relay 0.0.0.0:16501
+Restart=on-failure
+RestartSec=3
+# (it needs its own data folder and the network, nothing else)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sc64
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

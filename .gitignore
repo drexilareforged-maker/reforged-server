@@ -1,0 +1,9 @@
+target/
+**/target/
+**/target-test/
+**/gen/
+__pycache__/
+*.pyc
+data/
+*.db
+*.db-*

@@ -1,0 +1,11 @@
+# The Forged Alliance replay file (.SCFAReplay), read by the server (a vault replay's length, a live game's stream) and
+# by the launcher (a replay's setup, for Rehost; a live replay's whole messages). Written 2026-12-01 from our own
+# engine's reader (fork/fa-remaster/src/src/sim/replay.cpp ReadReplayHeader and command_stream.cpp), MIT.
+[package]
+name = "sc64-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"

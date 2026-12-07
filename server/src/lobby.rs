@@ -1,0 +1,601 @@
+// The lobbies, kept in memory while their players are in them. A host makes one, open (in the lobby list) or locked
+// (joined only with its code). Each member has a relay ticket: the key its launcher's packets carry through the relay
+// (relay.rs), so the relay knows whose they are. Every change is an event, numbered per lobby; the launchers ask for
+// the events after the last one they saw (a long poll that also tells the server they are still there).
+// Two kinds of lobby (task E, 2026-11-30):
+//   mode 1, the game's own lobby (launchers 0.3.x): the server only connects the players; slots, options and chat
+//     are in FAF's lobby screen inside the game.
+//   mode 2, the launcher's lobby: the server holds the setup (setup.rs), each member's Ready and game build, and the
+//     chat. The host's Launch starts every member's game with it; a game that finds a problem before the battle
+//     cancels the start, and everyone is back in the lobby.
+// A launcher of one kind can't join a lobby of the other: it is told to update.
+use crate::db::{random_code, User};
+use crate::setup::Setup;
+use rand::Rng;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+/// A member not heard from for this long has left (its launcher asks for events every 25 s at most).
+pub const MEMBER_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_PLAYERS: u32 = 16;
+pub const CODE_LEN: usize = 6;
+pub const MODE_GAME: u32 = 1;
+pub const MODE_LAUNCHER: u32 = 2;
+const CHAT_LEN: usize = 300;
+
+pub struct Member {
+    pub user: User,
+    pub ticket: [u8; 16],
+    pub last_seen: Instant,
+    /// Where its relay packets come from (its launcher's relay socket, as the server sees it), once it has bound.
+    pub relay_addr: Option<SocketAddr>,
+    /// Its game build (its launcher's releases/play/VERSION.json), and whether it has pressed Ready (mode 2).
+    pub version: String,
+    pub ready: bool,
+    /// Its chat lines lately, for a limit.
+    pub said: Vec<Instant>,
+    /// (server 0.5.0) Its trips to the relay in ms and its PC's speed (a score its launcher measures), for the lobby
+    pub ping: Option<u32>,
+    pub cpu: Option<u32>,
+}
+
+impl Member {
+    fn new(user: User, ticket: [u8; 16], version: String) -> Member {
+        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None }
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct Event {
+    pub seq: u64,
+    pub kind: String,
+    pub user: Option<User>,
+    /// A chat line, or why a start was cancelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+pub struct Lobby {
+    pub id: u64,
+    pub name: String,
+    pub host: i64,
+    pub map: String,
+    pub locked: bool,
+    pub code: String,
+    pub max_players: u32,
+    pub version: String,
+    pub in_game: bool,
+    pub closed: bool,
+    pub closed_at: Option<Instant>,
+    /// This game's own id (random): the vault keeps one replay under it.
+    pub game: String,
+    /// Who was in it when the game started: they may put its replay in the vault.
+    pub launch_members: Vec<User>,
+    pub members: Vec<Member>,
+    pub events: Vec<Event>,
+    pub next_seq: u64,
+    pub created: Instant,
+    pub changed: tokio::sync::watch::Sender<u64>,
+    /// MODE_GAME or MODE_LAUNCHER; the setup (MODE_LAUNCHER); the host pressed Launch and the games are starting.
+    pub mode: u32,
+    pub setup: Option<Setup>,
+    pub starting: bool,
+    /// A resumed game's saved game (task F), as the host sent it: every member's launcher fetches it before the launch.
+    pub save_file: Option<std::sync::Arc<Vec<u8>>>,
+    /// (server 0.5.0) A lobby the 1v1 queue made: rated, its two players matched by the server
+    pub queue: bool,
+    /// (server 0.5.0) The map and mods its members lack, as the host's launcher sent them: (kind, name) -> the zip
+    pub files: HashMap<(String, String), std::sync::Arc<Vec<u8>>>,
+}
+
+impl Lobby {
+    fn push(&mut self, kind: &str, user: Option<User>) {
+        self.push_text(kind, user, None);
+    }
+
+    pub fn push_text(&mut self, kind: &str, user: Option<User>, text: Option<String>) {
+        self.next_seq += 1;
+        self.events.push(Event { seq: self.next_seq, kind: kind.to_string(), user, text });
+        if self.events.len() > 500 {
+            self.events.drain(..250);
+        }
+        let _ = self.changed.send(self.next_seq);
+    }
+
+    pub fn host_name(&self) -> String {
+        self.members.iter().find(|m| m.user.id == self.host).map(|m| m.user.name.clone()).unwrap_or_default()
+    }
+
+    /// What the lobby list shows of it.
+    pub fn summary(&self) -> Value {
+        let map = self.setup.as_ref().map(|s| s.map.clone()).unwrap_or_else(|| self.map.clone());
+        let max = self.setup.as_ref().map(|s| s.slots.len() as u32).unwrap_or(self.max_players);
+        json!({
+            "id": self.id, "name": self.name, "host": self.host_name(), "map": map, "players": self.members.len(),
+            "max_players": max, "version": self.version, "in_game": self.in_game || self.starting, "locked": self.locked,
+            "mode": self.mode, "resume": self.setup.as_ref().map_or(false, |s| s.is_resume()), "mods": self.setup.as_ref().map_or(0, |s| s.mods.len()),
+            "queue": self.queue,
+        })
+    }
+
+    /// What its members see: the list's part, its code, and everyone in it (with the setup, each one's Ready and
+    /// game build, in a launcher's lobby).
+    pub fn detail(&self) -> Value {
+        let mut v = self.summary();
+        v["code"] = json!(self.code);
+        v["game"] = json!(self.game);
+        v["host_id"] = json!(self.host);
+        v["members"] = json!(self.members.iter().map(|m| json!({"id": m.user.id, "name": m.user.name, "version": m.version,
+            "ready": m.ready || m.user.id == self.host, "ping": m.ping, "cpu": m.cpu})).collect::<Vec<_>>());
+        v["files"] = json!(self.files.keys().map(|(k, n)| json!({ "kind": k, "name": n })).collect::<Vec<_>>());
+        v["seq"] = json!(self.next_seq);
+        if let Some(s) = &self.setup {
+            v["setup"] = json!(s);
+            v["starting"] = json!(self.starting);
+            if s.is_resume() {
+                v["save_ready"] = json!(self.save_file.is_some());
+            }
+        }
+        v
+    }
+
+    fn member_mut(&mut self, user_id: i64) -> Option<&mut Member> {
+        self.members.iter_mut().find(|m| m.user.id == user_id)
+    }
+
+    fn unready_all(&mut self) {
+        for m in &mut self.members {
+            m.ready = false;
+        }
+    }
+
+    // What stops the host's Launch now, in a sentence each (empty: nothing)
+    pub fn launch_problems(&self) -> Vec<String> {
+        let Some(s) = &self.setup else { return vec!["This lobby's setup is in the game.".into()] };
+        let mut out = Vec::new();
+        if s.armies() < 2 {
+            out.push("A battle needs two armies at least: add a player or an AI.".to_string());
+        }
+        if s.is_resume() && self.save_file.is_none() {
+            out.push("The saved game hasn't reached the server yet: wait a moment.".to_string());
+        }
+        for m in &self.members {
+            if m.user.id != self.host && !m.ready {
+                out.push(format!("{} isn't Ready.", m.user.name));
+            }
+            if m.user.id != self.host && !self.version.is_empty() && m.version != self.version {
+                out.push(format!("{} has game version {}, the host {}: both need the same.", m.user.name, if m.version.is_empty() { "unknown" } else { &m.version }, self.version));
+            }
+        }
+        out
+    }
+
+    pub fn member(&self, user_id: i64) -> Option<&Member> {
+        self.members.iter().find(|m| m.user.id == user_id)
+    }
+}
+
+#[derive(Default)]
+pub struct Lobbies {
+    next_id: u64,
+    pub map: HashMap<u64, Lobby>,
+    /// relay ticket -> (lobby, member)
+    pub tickets: HashMap<[u8; 16], (u64, i64)>,
+}
+
+pub struct NewLobby {
+    pub name: String,
+    pub map: String,
+    pub locked: bool,
+    pub max_players: u32,
+    pub version: String,
+    /// MODE_LAUNCHER: with the host's Skirmish setup to start from (setup.rs Setup::new) and their faction; or a saved
+    /// online game to resume (Setup::resumed, checked before).
+    pub mode: u32,
+    pub setup: Option<Value>,
+    pub faction: u32,
+    pub resume: Option<Value>,
+}
+
+impl Lobbies {
+    /// The lobby a user is in, if any.
+    pub fn lobby_of(&self, user_id: i64) -> Option<u64> {
+        self.map.values().find(|l| !l.closed && l.member(user_id).is_some()).map(|l| l.id)
+    }
+
+    fn new_ticket(&mut self, lobby: u64, user: i64) -> [u8; 16] {
+        loop {
+            let t: [u8; 16] = rand::thread_rng().gen();
+            if !self.tickets.contains_key(&t) {
+                self.tickets.insert(t, (lobby, user));
+                return t;
+            }
+        }
+    }
+
+    fn unique_code(&self) -> String {
+        loop {
+            let code = random_code(CODE_LEN);
+            if !self.map.values().any(|l| !l.closed && l.code == code) {
+                return code;
+            }
+        }
+    }
+
+    /// A new lobby with `host` in it (who first leaves any other).
+    pub fn create(&mut self, host: User, new: NewLobby) -> (u64, [u8; 16]) {
+        self.leave_any(host.id);
+        self.next_id += 1;
+        let id = self.next_id;
+        let code = self.unique_code();
+        let ticket = self.new_ticket(id, host.id);
+        let (changed, _) = tokio::sync::watch::channel(0);
+        let max_players = new.max_players.clamp(2, MAX_PLAYERS);
+        let mode = if new.mode == MODE_LAUNCHER { MODE_LAUNCHER } else { MODE_GAME };
+        let setup = (mode == MODE_LAUNCHER).then(|| match new.resume.as_ref().and_then(|r| Setup::resumed(host.id, r).ok()) {
+            Some(s) => s,
+            None => Setup::new(&new.map, max_players, host.id, new.faction, new.setup.as_ref()),
+        });
+        let mut lobby = Lobby {
+            id,
+            name: new.name,
+            host: host.id,
+            map: new.map,
+            locked: new.locked,
+            code,
+            max_players,
+            version: new.version.clone(),
+            in_game: false,
+            closed: false,
+            closed_at: None,
+            game: crate::db::hex(&rand::thread_rng().gen::<[u8; 8]>()),
+            launch_members: Vec::new(),
+            members: vec![Member::new(host.clone(), ticket, new.version)],
+            events: Vec::new(),
+            next_seq: 0,
+            created: Instant::now(),
+            changed,
+            mode,
+            setup,
+            starting: false,
+            save_file: None,
+            queue: false,
+            files: HashMap::new(),
+        };
+        lobby.push("joined", Some(host));
+        self.map.insert(id, lobby);
+        (id, ticket)
+    }
+
+    /// The lobby to join: by its code (any lobby), or by its id (open ones only). Err: why not, for the player.
+    pub fn find(&self, id: Option<u64>, code: Option<&str>) -> Result<u64, String> {
+        let found = match (id, code) {
+            (_, Some(code)) => {
+                let code = code.trim().to_ascii_uppercase();
+                self.map.values().find(|l| !l.closed && l.code == code).ok_or("No lobby has that code. Check it with the host.")?
+            }
+            (Some(id), None) => {
+                let l = self.map.get(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
+                if l.locked {
+                    return Err("That lobby is locked: it needs its code.".into());
+                }
+                l
+            }
+            (None, None) => return Err("Pick a lobby, or give its code.".into()),
+        };
+        Ok(found.id)
+    }
+
+    /// `user` into lobby `id`, from a launcher of `client`'s kind (MODE_GAME or MODE_LAUNCHER) with game build
+    /// `version`, and the faction it starts with in a launcher's lobby. Ok: its relay ticket. Err: why not.
+    pub fn join(&mut self, id: u64, user: User, client: u32, version: &str, faction: u32) -> Result<[u8; 16], String> {
+        if let Some(l) = self.map.get(&id) {
+            if let Some(m) = l.member(user.id) {
+                return Ok(m.ticket);  // (already in: the same ticket)
+            }
+            if l.closed {
+                return Err("That lobby has closed.".into());
+            }
+            if l.in_game || l.starting {
+                return Err("That game has started already.".into());
+            }
+            if l.mode == MODE_LAUNCHER && client != MODE_LAUNCHER {
+                return Err("That lobby is set up in the launcher, which yours is too old for: update your launcher (the Continue button), then join.".into());
+            }
+            if l.mode != MODE_LAUNCHER && client == MODE_LAUNCHER {
+                return Err("That lobby was opened by an older launcher: its host needs to update theirs.".into());
+            }
+            // (a launcher's lobby: armies up to the map's starts, the rest watch, up to 16 in all)
+            let full = if l.mode == MODE_LAUNCHER { l.members.len() as u32 >= MAX_PLAYERS } else { l.members.len() as u32 >= l.max_players };
+            if full {
+                return Err("That lobby is full.".into());
+            }
+        } else {
+            return Err("That lobby has closed.".into());
+        }
+        self.leave_any(user.id);
+        let ticket = self.new_ticket(id, user.id);
+        let l = self.map.get_mut(&id).unwrap();
+        l.members.push(Member::new(user.clone(), ticket, version.to_string()));
+        if let Some(s) = &mut l.setup {
+            s.add_member(user.id, faction);
+        }
+        l.push("joined", Some(user));
+        Ok(ticket)
+    }
+
+    /// `user` out of lobby `id`. Before the game starts, the host leaving closes it. Once the game runs it stays for
+    /// the players still in it (the relay carries their game on), and closes with the last of them. A player who
+    /// leaves while the games start (a launcher's lobby) cancels the start.
+    pub fn leave(&mut self, id: u64, user_id: i64) {
+        self.leave_saying(id, user_id, "left");
+    }
+
+    fn leave_saying(&mut self, id: u64, user_id: i64, kind: &str) {
+        let Some(l) = self.map.get_mut(&id) else { return };
+        let Some(at) = l.members.iter().position(|m| m.user.id == user_id) else { return };
+        let m = l.members.remove(at);
+        self.tickets.remove(&m.ticket);
+        if !l.in_game {
+            if let Some(s) = &mut l.setup {
+                s.remove_member(user_id);
+            }
+        }
+        let name = m.user.name.clone();
+        l.push(kind, Some(m.user));
+        if l.starting && !l.in_game && user_id != l.host {
+            l.starting = false;
+            l.unready_all();
+            l.push_text("cancelled", None, Some(format!("{} left, so the game didn't start.", name)));
+        }
+        if (user_id == l.host && !l.in_game) || l.members.is_empty() {
+            self.close(id);
+        }
+    }
+
+    // The lobby `id` as `user` may change it: a member's, a launcher's lobby, not started
+    fn open_setup(&mut self, id: u64, user_id: i64) -> Result<&mut Lobby, String> {
+        let l = self.map.get_mut(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
+        if l.member(user_id).is_none() {
+            return Err("You aren't in that lobby.".into());
+        }
+        if l.setup.is_none() {
+            return Err("This lobby is set up in the game.".into());
+        }
+        if l.starting || l.in_game {
+            return Err("The game is starting: wait for it.".into());
+        }
+        Ok(l)
+    }
+
+    /// The host's change to the setup (setup.rs host_change). Everyone else is un-Ready: they see the new setup.
+    pub fn host_change(&mut self, id: u64, user_id: i64, op: &Value) -> Result<(), String> {
+        let l = self.open_setup(id, user_id)?;
+        if l.host != user_id {
+            return Err("Only the host changes that.".into());
+        }
+        l.setup.as_mut().unwrap().host_change(op)?;
+        l.unready_all();
+        l.push("setup", None);
+        Ok(())
+    }
+
+    /// A member's change to their own place (setup.rs member_change), or { "ready": bool }. A change of place makes
+    /// them un-Ready.
+    pub fn member_change(&mut self, id: u64, user_id: i64, op: &Value) -> Result<(), String> {
+        // (server 0.5.0: a member's ping and PC speed, at any time; the first of them told to the lobby)
+        if let Some(stats) = op.get("stats") {
+            let l = self.map.get_mut(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
+            let m = l.member_mut(user_id).ok_or("You aren't in that lobby.")?;
+            let first = m.ping.is_none() && m.cpu.is_none();
+            m.ping = stats.get("ping").and_then(Value::as_u64).map(|x| x.min(10_000) as u32).or(m.ping);
+            m.cpu = stats.get("cpu").and_then(Value::as_u64).map(|x| x.min(1_000_000) as u32).or(m.cpu);
+            if first {
+                let user = m.user.clone();
+                l.push("stats", Some(user));
+            }
+            return Ok(());
+        }
+        let l = self.open_setup(id, user_id)?;
+        if let Some(ready) = op.get("ready").and_then(Value::as_bool) {
+            let m = l.member_mut(user_id).unwrap();
+            if m.ready != ready {
+                m.ready = ready;
+                let user = m.user.clone();
+                l.push(if ready { "ready" } else { "unready" }, Some(user));
+            }
+            return Ok(());
+        }
+        l.setup.as_mut().unwrap().member_change(user_id, op)?;
+        let m = l.member_mut(user_id).unwrap();
+        m.ready = false;
+        let user = m.user.clone();
+        l.push("setup", Some(user));
+        Ok(())
+    }
+
+    /// A chat line from a member: 300 characters at most, 5 in 10 seconds.
+    pub fn chat(&mut self, id: u64, user_id: i64, text: &str) -> Result<(), String> {
+        let l = self.map.get_mut(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
+        let text: String = text.chars().filter(|c| !c.is_control()).take(CHAT_LEN).collect::<String>().trim().to_string();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let m = l.member_mut(user_id).ok_or("You aren't in that lobby.")?;
+        let now = Instant::now();
+        m.said.retain(|t| now.duration_since(*t) < Duration::from_secs(10));
+        if m.said.len() >= 5 {
+            return Err("Slow down a little.".into());
+        }
+        m.said.push(now);
+        let user = m.user.clone();
+        l.push_text("chat", Some(user), Some(text));
+        Ok(())
+    }
+
+    /// The host's Launch: the setup it saw (`rev`) is the one now, every other member Ready with the host's game
+    /// build, two armies at least. Then the lobby leaves the list and every member's launcher starts its game.
+    pub fn launch(&mut self, id: u64, user_id: i64, rev: u64) -> Result<(), String> {
+        let l = self.open_setup(id, user_id)?;
+        if l.host != user_id {
+            return Err("Only the host launches the game.".into());
+        }
+        if l.setup.as_ref().unwrap().rev != rev {
+            return Err("The setup changed just now: look at it again, then launch.".into());
+        }
+        let problems = l.launch_problems();
+        if !problems.is_empty() {
+            return Err(problems.join(" "));
+        }
+        l.starting = true;
+        l.launch_members = l.members.iter().map(|m| m.user.clone()).collect();
+        l.push("launch", None);
+        Ok(())
+    }
+
+    /// A start that can't go on (a member's game found a problem, as another version or a missing map): everyone is
+    /// back in the lobby, un-Ready, told why.
+    pub fn cancel(&mut self, id: u64, user_id: i64, why: &str) -> Result<(), String> {
+        let l = self.map.get_mut(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
+        let who = l.member(user_id).map(|m| m.user.clone()).ok_or("You aren't in that lobby.")?;
+        if !l.starting || l.in_game {
+            return Ok(());
+        }
+        l.starting = false;
+        l.unready_all();
+        let why: String = why.chars().filter(|c| !c.is_control()).take(CHAT_LEN).collect();
+        l.push_text("cancelled", Some(who), Some(if why.trim().is_empty() { "The game couldn't start.".into() } else { why }));
+        Ok(())
+    }
+
+    /// The host sends a member away.
+    pub fn kick(&mut self, id: u64, host_id: i64, user_id: i64) -> Result<(), String> {
+        let l = self.map.get(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
+        if l.host != host_id {
+            return Err("Only the host does that.".into());
+        }
+        if user_id == host_id || l.member(user_id).is_none() {
+            return Err("No such player here.".into());
+        }
+        if l.starting || l.in_game {
+            return Err("The game is starting: wait for it.".into());
+        }
+        self.leave_saying(id, user_id, "kicked");
+        Ok(())
+    }
+
+    fn leave_any(&mut self, user_id: i64) {
+        if let Some(id) = self.lobby_of(user_id) {
+            self.leave(id, user_id);
+        }
+    }
+
+    pub fn close(&mut self, id: u64) {
+        let Some(l) = self.map.get_mut(&id) else { return };
+        if l.closed {
+            return;
+        }
+        l.closed = true;
+        l.closed_at = Some(Instant::now());
+        for m in l.members.drain(..) {
+            self.tickets.remove(&m.ticket);
+        }
+        l.push("closed", None);
+    }
+
+    /// The host's game started the battle: the lobby leaves the list, and nobody more may join.
+    pub fn launched(&mut self, id: u64) {
+        if let Some(l) = self.map.get_mut(&id) {
+            if !l.in_game {
+                l.in_game = true;
+                l.starting = false;
+                l.launch_members = l.members.iter().map(|m| m.user.clone()).collect();
+                l.push("launched", None);
+            }
+        }
+    }
+
+    /// A member was heard from.
+    pub fn seen(&mut self, id: u64, user_id: i64) {
+        if let Some(m) = self.map.get_mut(&id).and_then(|l| l.members.iter_mut().find(|m| m.user.id == user_id)) {
+            m.last_seen = Instant::now();
+        }
+    }
+
+    /// Members not heard from leave; closed lobbies go once their last events could have been read.
+    pub fn sweep(&mut self) {
+        let now = Instant::now();
+        let mut gone = Vec::new();
+        for l in self.map.values() {
+            for m in &l.members {
+                if now.duration_since(m.last_seen) > MEMBER_TIMEOUT {
+                    gone.push((l.id, m.user.id));
+                }
+            }
+        }
+        for (id, user) in gone {
+            self.leave(id, user);
+        }
+        // (a closed lobby is kept a minute, so that its players' launchers hear it closed)
+        self.map.retain(|_, l| l.closed_at.map_or(true, |t| now.duration_since(t) < Duration::from_secs(60)));
+    }
+
+    /// The lobby list: open lobbies, newest first (games under way too, marked, but never locked ones).
+    pub fn list(&self) -> Vec<Value> {
+        let mut v: Vec<&Lobby> = self.map.values().filter(|l| !l.closed && !l.locked).collect();
+        v.sort_by(|a, b| b.id.cmp(&a.id));
+        v.iter().map(|l| l.summary()).collect()
+    }
+
+    /// (0.5.0) The battles under way that `user_id` was in when they began and has left since: they may come back.
+    pub fn rejoinable(&self, user_id: i64) -> Vec<Value> {
+        self.map
+            .values()
+            .filter(|l| !l.closed && l.in_game && l.launch_members.iter().any(|u| u.id == user_id) && l.member(user_id).is_none())
+            .map(|l| {
+                let mut s = l.summary();
+                s["game"] = json!(l.game);
+                s["rejoin"] = json!(true);
+                s
+            })
+            .collect()
+    }
+
+    /// (0.5.0) `user` back into the battle under way in lobby `id`, which they were in when it began: a member again
+    /// with a new relay ticket (the same one when they are still a member), and every member told ("rejoin"), whose
+    /// launchers then connect their games to them. Ok: (the ticket, the game's id). Err: why not.
+    pub fn rejoin(&mut self, id: u64, user: User, version: &str) -> Result<([u8; 16], String), String> {
+        let Some(l) = self.map.get(&id) else { return Err("That battle has ended.".into()) };
+        if l.closed || !l.in_game {
+            return Err("That battle isn't under way any more.".into());
+        }
+        if !l.launch_members.iter().any(|u| u.id == user.id) {
+            return Err("You weren't in that battle when it began.".into());
+        }
+        let game = l.game.clone();
+        let ticket = match l.member(user.id) {
+            Some(m) => m.ticket,
+            None => {
+                if let Some(other) = self.lobby_of(user.id) {
+                    if other != id {
+                        self.leave(other, user.id);
+                    }
+                }
+                let t = self.new_ticket(id, user.id);
+                let l = self.map.get_mut(&id).unwrap();
+                l.members.push(Member::new(user.clone(), t, version.to_string()));
+                t
+            }
+        };
+        let l = self.map.get_mut(&id).unwrap();
+        l.push("rejoin", Some(user));
+        Ok((ticket, game))
+    }
+
+    /// (0.5.0) Whether `user_id` was in the battle `game` (under way, or just ended) when it began.
+    pub fn was_in_game(&self, game: &str, user_id: i64) -> bool {
+        self.map.values().any(|l| l.game == game && l.launch_members.iter().any(|u| u.id == user_id))
+    }
+}

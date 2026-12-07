@@ -1,0 +1,596 @@
+// The HTTPS API the launchers use (JSON; a token from sign-in in "Authorization: Bearer <token>"):
+//   GET  /api/v1/info                       the server's name, its relay port, whether sign-up needs an invite
+//   POST /api/v1/signup   {invite, name, password}       -> {token, user}
+//   POST /api/v1/signin   {name, password}               -> {token, user}
+//   POST /api/v1/signout
+//   GET  /api/v1/me                                      -> {user, lobby}
+//   GET  /api/v1/lobbies                                 the lobby list: open lobbies only
+//   POST /api/v1/lobbies  {name, map, locked, max_players, version}   -> {lobby (with its code), ticket}
+//        with mode 2 (a launcher's lobby, task E): also {mode: 2, setup: the host's Skirmish setup, faction}
+//   POST /api/v1/lobbies/join   {id} or {code}, and {client: 2, version, faction} from a launcher of mode 2
+//                                                        -> {lobby, ticket}
+//   POST /api/v1/lobbies/{id}/leave
+//   POST /api/v1/lobbies/{id}/launched                   (the host) the game started: off the list, nobody more joins
+//   A launcher's lobby (mode 2; lobby.rs, setup.rs):
+//   POST /api/v1/lobbies/{id}/setup   a change          (the host) the map, options, mods, a start, a swap
+//   POST /api/v1/lobbies/{id}/me      a change          a member's own start, faction, team, colour; {ready: bool}
+//   POST /api/v1/lobbies/{id}/chat    {text}
+//   POST /api/v1/lobbies/{id}/launch  {rev}             (the host) every member's launcher starts its game
+//   POST /api/v1/lobbies/{id}/cancel  {why}             a member's game can't start the battle: back to the lobby
+//   POST /api/v1/lobbies/{id}/kick    {user}            (the host)
+//   A saved online game resumed (task F): POST /api/v1/lobbies with {mode: 2, resume: {name, sha256, bytes, map, seats,
+//   ...}}; then
+//   POST /api/v1/lobbies/{id}/save    the save's bytes  (the host) its SHA-256 must be the resume's
+//   GET  /api/v1/lobbies/{id}/save                      (a member) the save, fetched before the launch
+//   GET  /api/v1/lobbies/{id}/events?after=N&wait=S      the events after N, waiting up to S seconds (at most 25) for one
+//   GET  /api/v1/replays?limit=N                         the vault's newest replays
+//   POST /api/v1/replays?title=..&map=..&players=..      a replay file as the body (an FA replay, 32 MB at most);
+//        or ?game=<a lobby's game id>                    an online game's, from one of its players: one kept a game
+//   GET  /api/v1/replays/{id}/file
+//   GET  /api/v1/updates                                 the newest launcher and game build (<data>/files/manifest.json)
+//   GET  /files/{name}                                   a file the manifest names (<data>/files/<name>)
+use crate::db::{hex, valid_name, User};
+use crate::lobby::NewLobby;
+use crate::App;
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const MAX_REPLAY: usize = 32 * 1024 * 1024;
+pub const REPLAYS_PER_DAY: i64 = 50;
+
+pub struct ApiError(pub StatusCode, pub String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+pub fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, msg.into())
+}
+
+pub type Res = Result<Json<Value>, ApiError>;
+
+pub fn router(app: Arc<App>) -> Router {
+    let r = Router::new()
+        .route("/api/v1/info", get(info))
+        .route("/api/v1/signup", post(signup))
+        .route("/api/v1/signin", post(signin))
+        .route("/api/v1/signout", post(signout))
+        .route("/api/v1/me", get(me))
+        .route("/api/v1/lobbies", get(list).post(create))
+        .route("/api/v1/lobbies/join", post(join))
+        .route("/api/v1/lobbies/{id}/leave", post(leave))
+        .route("/api/v1/lobbies/{id}/rejoin", post(rejoin))
+        .route("/api/v1/rejoin", get(rejoinable))
+        .route("/api/v1/lobbies/{id}/launched", post(launched))
+        .route("/api/v1/lobbies/{id}/setup", post(setup_change))
+        .route("/api/v1/lobbies/{id}/me", post(member_change))
+        .route("/api/v1/lobbies/{id}/chat", post(chat))
+        .route("/api/v1/lobbies/{id}/launch", post(launch))
+        .route("/api/v1/lobbies/{id}/cancel", post(cancel))
+        .route("/api/v1/lobbies/{id}/kick", post(kick))
+        .route("/api/v1/lobbies/{id}/save", get(lobby_save).post(lobby_save_upload))
+        .route("/api/v1/lobbies/{id}/events", get(events))
+        .route("/api/v1/replays", get(replays).post(upload_replay))
+        .route("/api/v1/replays/{id}/file", get(replay_file))
+        .route("/api/v1/updates", get(updates))
+        .route("/files/{name}", get(file));
+    crate::chat::routes(crate::social::routes(crate::more::routes(r)))
+        .layer(DefaultBodyLimit::max(MAX_REPLAY + 4096))
+        .with_state(app)
+}
+
+pub fn token_of(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    v.strip_prefix("Bearer ").map(|t| t.trim().to_string())
+}
+
+pub fn auth(app: &App, headers: &HeaderMap) -> Result<User, ApiError> {
+    let token = token_of(headers).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Sign in first.".into()))?;
+    let user = app.db.lock().unwrap().user_by_token(&token).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "Your sign-in has expired: sign in again.".into()))?;
+    crate::more::heard_from(app, user.id);
+    Ok(user)
+}
+
+/// Sign-in and sign-up tries per address: 20 in 10 minutes.
+pub fn too_many_tries(app: &App, ip: SocketAddr) -> bool {
+    let mut tries = app.tries.lock().unwrap();
+    let now = Instant::now();
+    tries.retain(|_, v: &mut Vec<Instant>| {
+        v.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+        !v.is_empty()
+    });
+    let v = tries.entry(ip.ip().to_string()).or_default();
+    v.push(now);
+    v.len() > 20
+}
+
+async fn info(State(app): State<Arc<App>>) -> Res {
+    Ok(Json(json!({ "server": "SupCom 64", "version": env!("CARGO_PKG_VERSION"), "relay_port": app.relay_port, "invite_only": !crate::safety::open_signup(&app.data),
+                    "notice": crate::more::notice_json(&app), "live_delay": app.live.lock().unwrap().delay.as_secs() })))
+}
+
+#[derive(Deserialize)]
+struct SignUp {
+    #[serde(default)]
+    invite: String,
+    name: String,
+    password: String,
+}
+
+async fn signup(State(app): State<Arc<App>>, ConnectInfo(ip): ConnectInfo<SocketAddr>, Json(b): Json<SignUp>) -> Res {
+    if too_many_tries(&app, ip) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
+    }
+    let name = b.name.trim().to_string();
+    if !valid_name(&name) {
+        return Err(bad("A name is 3 to 20 letters, digits, _ or -."));
+    }
+    crate::safety::name_allowed(&app.data, &name).map_err(bad)?;
+    if b.password.len() < 8 || b.password.len() > 200 {
+        return Err(bad("A password is 8 characters at least."));
+    }
+    let password = b.password.clone();
+    let hash = tokio::task::spawn_blocking(move || crate::hash_password(&password)).await.map_err(|e| bad(e.to_string()))?;
+    // (0.6.0) open sign-up (<data>/open_signup): no invite needed, at most SIGNUPS_PER_DAY accounts an address a day
+    let open = crate::safety::open_signup(&app.data);
+    let ipkey = ip.ip().to_string();
+    if open && b.invite.trim().is_empty() && !crate::safety::signup_allowed(&mut app.signups.lock().unwrap(), &ipkey) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many new accounts from here today: try again tomorrow.".into()));
+    }
+    if !open && b.invite.trim().is_empty() {
+        return Err(bad("Sign-up needs an invite code from a friend for now."));
+    }
+    let invite = if open && b.invite.trim().is_empty() { None } else { Some(b.invite.as_str()) };
+    let user = app.db.lock().unwrap().signup(invite, &name, &hash).map_err(bad)?;
+    if invite.is_none() {
+        crate::safety::signup_made(&mut app.signups.lock().unwrap(), &ipkey);
+    }
+    let token = app.db.lock().unwrap().new_token(user.id);
+    println!("sc64-server: new account {} ({})", user.name, user.id);
+    Ok(Json(json!({ "token": token, "user": user })))
+}
+
+#[derive(Deserialize)]
+struct SignIn {
+    name: String,
+    password: String,
+}
+
+async fn signin(State(app): State<Arc<App>>, ConnectInfo(ip): ConnectInfo<SocketAddr>, Json(b): Json<SignIn>) -> Res {
+    if too_many_tries(&app, ip) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
+    }
+    let found = app.db.lock().unwrap().user_by_name(b.name.trim());
+    let wrong = || ApiError(StatusCode::UNAUTHORIZED, "That name and password don't match.".into());
+    let Some((user, hash, banned_why)) = found else {
+        // (the same time as a real check, so a wrong name isn't told apart by its answer's speed)
+        let _ = tokio::task::spawn_blocking(|| crate::hash_password("not a password")).await;
+        return Err(wrong());
+    };
+    let password = b.password.clone();
+    let ok = tokio::task::spawn_blocking(move || crate::verify_password(&password, &hash)).await.unwrap_or(false);
+    if !ok {
+        return Err(wrong());
+    }
+    if let Some(why) = banned_why {
+        return Err(ApiError(StatusCode::FORBIDDEN, why));
+    }
+    let token = app.db.lock().unwrap().new_token(user.id);
+    Ok(Json(json!({ "token": token, "user": user })))
+}
+
+async fn signout(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+    if let Some(t) = token_of(&headers) {
+        app.db.lock().unwrap().drop_token(&t);
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+    let user = auth(&app, &headers)?;
+    let mut lobby = {
+        let l = app.lobbies.lock().unwrap();
+        l.lobby_of(user.id).and_then(|id| l.map.get(&id)).map(|l| l.detail()).unwrap_or(Value::Null)
+    };
+    crate::more::rate_lobby(&app, &mut lobby);
+    let (admin, muted, rating) = {
+        let db = app.db.lock().unwrap();
+        (db.is_admin(user.id), db.muted_until(user.id), db.rating(user.id))
+    };
+    Ok(Json(json!({ "user": user, "lobby": lobby, "admin": admin, "muted_until": muted, "rating": rating.0.shown(), "rated": rating.1,
+                    "notice": crate::more::notice_json(&app) })))
+}
+
+async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+    let user = auth(&app, &headers)?;
+    let mut list = app.lobbies.lock().unwrap().list();
+    crate::more::rate_list(&app, &mut list);
+    // (0.5.0: a friend's lobby marked, and first)
+    let friends: std::collections::HashSet<String> = app.db.lock().unwrap().friends(user.id).into_iter().map(|f| f.1.to_ascii_lowercase()).collect();
+    for x in list.iter_mut() {
+        let f = x["host"].as_str().map_or(false, |h| friends.contains(&h.to_ascii_lowercase()));
+        x["friend"] = json!(f);
+    }
+    list.sort_by_key(|x| x["friend"] != true);
+    Ok(Json(json!({ "lobbies": list })))
+}
+
+#[derive(Deserialize)]
+struct Create {
+    name: String,
+    map: String,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default = "eight")]
+    max_players: u32,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    mode: u32,
+    #[serde(default)]
+    setup: Option<Value>,
+    #[serde(default = "uef")]
+    faction: u32,
+    #[serde(default)]
+    resume: Option<Value>,
+}
+
+fn eight() -> u32 {
+    8
+}
+
+fn uef() -> u32 {
+    1
+}
+
+pub fn clean(text: &str, max: usize) -> String {
+    text.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
+}
+
+async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Create>) -> Res {
+    let user = auth(&app, &headers)?;
+    let name = crate::words::words(&app.data).mask(&clean(&b.name, 40));
+    let name = if name.is_empty() { format!("{}'s game", user.name) } else { name };
+    let map = clean(&b.map, 100);
+    if b.mode == crate::lobby::MODE_LAUNCHER && !crate::setup::valid_map(&map) {
+        return Err(bad("Pick a map first."));
+    }
+    // (the host's Skirmish setup, as a launcher sends it: 64 KB at most)
+    if b.setup.as_ref().map_or(false, |s| serde_json::to_string(s).map(|t| t.len()).unwrap_or(usize::MAX) > 64 * 1024) {
+        return Err(bad("That setup is too large."));
+    }
+    // (a saved game to resume: its seats checked here, so that the lobby is made only from one that checks out)
+    if let Some(r) = &b.resume {
+        if b.mode != crate::lobby::MODE_LAUNCHER || serde_json::to_string(r).map(|t| t.len()).unwrap_or(usize::MAX) > 64 * 1024 {
+            return Err(bad("That saved game can't be resumed here."));
+        }
+        let sha = r.get("sha256").and_then(Value::as_str).unwrap_or("");
+        if sha.len() != 64 || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(bad("The saved game has no SHA-256."));
+        }
+        crate::setup::Setup::resumed(user.id, r).map_err(bad)?;
+    }
+    let new = NewLobby { name, map, locked: b.locked, max_players: b.max_players, version: clean(&b.version, 80), mode: b.mode, setup: b.setup, faction: b.faction,
+                         resume: b.resume };
+    let mut l = app.lobbies.lock().unwrap();
+    let (id, ticket) = l.create(user.clone(), new);
+    let lobby = l.map.get(&id).unwrap();
+    println!("sc64-server: {} hosts lobby {} ({}{}{})", user.name, id, if lobby.locked { "locked, code " } else { "open" }, if lobby.locked { lobby.code.as_str() } else { "" },
+             if lobby.mode == crate::lobby::MODE_LAUNCHER { ", the launcher's lobby" } else { "" });
+    let mut detail = lobby.detail();
+    drop(l);
+    crate::more::rate_lobby(&app, &mut detail);
+    Ok(Json(json!({ "lobby": detail, "ticket": hex(&ticket), "you": user })))
+}
+
+#[derive(Deserialize)]
+struct Join {
+    id: Option<u64>,
+    code: Option<String>,
+    #[serde(default)]
+    client: u32,
+    #[serde(default)]
+    version: String,
+    #[serde(default = "uef")]
+    faction: u32,
+}
+
+async fn join(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Join>) -> Res {
+    let user = auth(&app, &headers)?;
+    let mut l = app.lobbies.lock().unwrap();
+    let id = l.find(b.id, b.code.as_deref()).map_err(bad)?;
+    let client = if b.client == crate::lobby::MODE_LAUNCHER { crate::lobby::MODE_LAUNCHER } else { crate::lobby::MODE_GAME };
+    let ticket = l.join(id, user.clone(), client, &clean(&b.version, 80), b.faction).map_err(bad)?;
+    let mut detail = l.map.get(&id).unwrap().detail();
+    drop(l);
+    crate::more::rate_lobby(&app, &mut detail);
+    Ok(Json(json!({ "lobby": detail, "ticket": hex(&ticket), "you": user })))
+}
+
+// (0.5.0) Coming back into a battle under way: the ones this player may come back to, and coming back
+async fn rejoinable(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+    let user = auth(&app, &headers)?;
+    let list = app.lobbies.lock().unwrap().rejoinable(user.id);
+    Ok(Json(json!({ "battles": list })))
+}
+
+#[derive(Deserialize)]
+struct Rejoin {
+    #[serde(default)]
+    version: String,
+}
+
+async fn rejoin(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Rejoin>) -> Res {
+    let user = auth(&app, &headers)?;
+    let mut l = app.lobbies.lock().unwrap();
+    let (ticket, game) = l.rejoin(id, user.clone(), &clean(&b.version, 80)).map_err(bad)?;
+    let mut detail = l.map.get(&id).unwrap().detail();
+    drop(l);
+    crate::more::rate_lobby(&app, &mut detail);
+    println!("sc64-server: {} rejoins the battle of lobby {}", user.name, id);
+    Ok(Json(json!({ "lobby": detail, "ticket": hex(&ticket), "you": user, "game": game })))
+}
+
+// The launcher's lobby (mode 2): each answers with the lobby as its members see it now
+
+fn lobby_now(app: &App, id: u64) -> Value {
+    let mut v = app.lobbies.lock().unwrap().map.get(&id).map(|l| l.detail()).unwrap_or(Value::Null);
+    crate::more::rate_lobby(app, &mut v);
+    v
+}
+
+async fn setup_change(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(op): Json<Value>) -> Res {
+    let user = auth(&app, &headers)?;
+    app.lobbies.lock().unwrap().host_change(id, user.id, &op).map_err(bad)?;
+    Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
+}
+
+async fn member_change(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(op): Json<Value>) -> Res {
+    let user = auth(&app, &headers)?;
+    app.lobbies.lock().unwrap().member_change(id, user.id, &op).map_err(bad)?;
+    Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
+}
+
+#[derive(Deserialize)]
+struct Chat {
+    text: String,
+}
+
+async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Chat>) -> Res {
+    let user = auth(&app, &headers)?;
+    let muted = app.db.lock().unwrap().muted_until(user.id);
+    if muted > crate::db::now() {
+        let hours = ((muted - crate::db::now()) as f64 / 3600.0).ceil() as i64;
+        return Err(ApiError(StatusCode::FORBIDDEN, format!("You're muted for {} more hour{}: you can't chat until then.", hours, if hours == 1 { "" } else { "s" })));
+    }
+    let text = crate::words::words(&app.data).mask(&b.text);  // (0.7.0: the cuss filter)
+    app.lobbies.lock().unwrap().chat(id, user.id, &text).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct Launch {
+    rev: u64,
+}
+
+async fn launch(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Launch>) -> Res {
+    let user = auth(&app, &headers)?;
+    app.lobbies.lock().unwrap().launch(id, user.id, b.rev).map_err(bad)?;
+    println!("sc64-server: {} launches lobby {}", user.name, id);
+    Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
+}
+
+#[derive(Deserialize)]
+struct Cancel {
+    #[serde(default)]
+    why: String,
+}
+
+async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Cancel>) -> Res {
+    let user = auth(&app, &headers)?;
+    app.lobbies.lock().unwrap().cancel(id, user.id, &b.why).map_err(bad)?;
+    Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
+}
+
+#[derive(Deserialize)]
+struct Kick {
+    user: i64,
+}
+
+async fn kick(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Kick>) -> Res {
+    let user = auth(&app, &headers)?;
+    app.lobbies.lock().unwrap().kick(id, user.id, b.user).map_err(bad)?;
+    Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
+}
+
+async fn leave(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>) -> Res {
+    let user = auth(&app, &headers)?;
+    app.lobbies.lock().unwrap().leave(id, user.id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn launched(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>) -> Res {
+    let user = auth(&app, &headers)?;
+    {
+        let mut l = app.lobbies.lock().unwrap();
+        match l.map.get(&id) {
+            Some(lobby) if lobby.host == user.id => l.launched(id),
+            Some(_) => return Err(ApiError(StatusCode::FORBIDDEN, "Only the host starts the game.".into())),
+            None => return Err(bad("That lobby has closed.")),
+        }
+    }
+    crate::more::record_game_start(&app, id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn events(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Query(q): Query<HashMap<String, String>>) -> Res {
+    let user = auth(&app, &headers)?;
+    let after: u64 = q.get("after").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let wait = q.get("wait").and_then(|s| s.parse::<u64>().ok()).unwrap_or(25).min(25);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
+    loop {
+        let mut rx = {
+            let mut l = app.lobbies.lock().unwrap();
+            l.seen(id, user.id);
+            let Some(lobby) = l.map.get(&id) else {
+                return Ok(Json(json!({ "events": [{ "seq": after + 1, "kind": "closed", "user": null }], "lobby": null, "closed": true })));
+            };
+            if lobby.member(user.id).is_none() && !lobby.closed {
+                return Err(ApiError(StatusCode::FORBIDDEN, "You aren't in that lobby.".into()));
+            }
+            let new: Vec<_> = lobby.events.iter().filter(|e| e.seq > after).cloned().collect();
+            if !new.is_empty() || tokio::time::Instant::now() >= deadline {
+                let (mut detail, closed) = (lobby.detail(), lobby.closed);
+                drop(l);
+                crate::more::rate_lobby(&app, &mut detail);
+                return Ok(Json(json!({ "events": new, "lobby": detail, "closed": closed })));
+            }
+            lobby.changed.subscribe()
+        };
+        let _ = tokio::time::timeout_at(deadline, rx.changed()).await;
+    }
+}
+
+// A resumed game's saved game: the host's, kept with the lobby (memory only) while it lasts
+async fn lobby_save_upload(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, body: Bytes) -> Res {
+    let user = auth(&app, &headers)?;
+    if body.len() > MAX_REPLAY {
+        return Err(bad("That saved game is too large."));
+    }
+    let sha = hex(&Sha256::digest(&body));
+    let mut l = app.lobbies.lock().unwrap();
+    let lobby = l.map.get_mut(&id).filter(|l| !l.closed).ok_or_else(|| bad("That lobby has closed."))?;
+    if lobby.host != user.id {
+        return Err(ApiError(StatusCode::FORBIDDEN, "Only the host sends the saved game.".into()));
+    }
+    let want = lobby.setup.as_ref().and_then(|s| s.resume.as_ref()).and_then(|r| r.get("sha256")).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    if want.is_empty() {
+        return Err(bad("This lobby resumes no saved game."));
+    }
+    if sha != want {
+        return Err(bad("That isn't the saved game this lobby resumes."));
+    }
+    lobby.save_file = Some(Arc::new(body.to_vec()));
+    let detail = lobby.detail();
+    println!("sc64-server: {} sent lobby {}'s saved game ({} bytes)", user.name, id, body.len());
+    Ok(Json(json!({ "lobby": detail })))
+}
+
+async fn lobby_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>) -> Result<Response, ApiError> {
+    let user = auth(&app, &headers)?;
+    let bytes = {
+        let l = app.lobbies.lock().unwrap();
+        let lobby = l.map.get(&id).filter(|l| !l.closed).ok_or_else(|| bad("That lobby has closed."))?;
+        if lobby.member(user.id).is_none() {
+            return Err(ApiError(StatusCode::FORBIDDEN, "You aren't in that lobby.".into()));
+        }
+        lobby.save_file.clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "The saved game hasn't reached the server yet.".into()))?
+    };
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string())], Body::from(bytes.as_ref().clone())).into_response())
+}
+
+async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
+    auth(&app, &headers)?;
+    let limit = q.get("limit").and_then(|s| s.parse::<i64>().ok()).unwrap_or(50).clamp(1, 500);
+    let s = |k: &str| clean(q.get(k).map(String::as_str).unwrap_or(""), 80);
+    let days = q.get("days").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let min = q.get("min_minutes").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    Ok(Json(json!({ "replays": app.db.lock().unwrap().search_replays(&s("q"), &s("player"), &s("map"), days, min, limit) })))
+}
+
+async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
+    let user = auth(&app, &headers)?;
+    if body.len() > MAX_REPLAY {
+        return Err(bad("That replay is too large."));
+    }
+    // (only Forged Alliance replays: they begin with the game's version line)
+    if !body.windows(17).take(64).any(|w| w == b"Supreme Commander") {
+        return Err(bad("That isn't a Forged Alliance replay."));
+    }
+    if app.db.lock().unwrap().replays_today(user.id) >= REPLAYS_PER_DAY {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "That's the day's limit of replays for your account.".into()));
+    }
+    let get = |k: &str, max: usize| clean(q.get(k).map(String::as_str).unwrap_or(""), max);
+    let (mut title, mut map, mut players, mut game) = (get("title", 80), get("map", 80), get("players", 300), None);
+    // An online game's replay (?game=<its id>): from a player who was in it when it started; its name, map and
+    // players are the lobby's own, and the vault keeps one replay for the game.
+    if let Some(g) = q.get("game").filter(|g| !g.is_empty()) {
+        let l = app.lobbies.lock().unwrap();
+        if let Some(lobby) = l.map.values().find(|l| &l.game == g) {
+            if !lobby.launch_members.iter().any(|m| m.id == user.id) {
+                return Err(ApiError(StatusCode::FORBIDDEN, "You weren't in that game when it started.".into()));
+            }
+            let mut names: Vec<&str> = lobby.launch_members.iter().map(|m| m.name.as_str()).collect();
+            names.sort();
+            title = format!("{}: {}", lobby.name, names.join(", ")).chars().take(120).collect();
+            map = lobby.setup.as_ref().map(|s| s.map.clone()).unwrap_or_else(|| lobby.map.clone());
+            players = names.join(",");
+            game = Some(g.clone());
+        }
+    }
+    let sha = hex(&Sha256::digest(&body));
+    let (id, new) = app.db.lock().unwrap().add_replay(user.id, &title, &map, &players, body.len() as i64, &sha, game.as_deref()).map_err(bad)?;
+    if new {
+        // (its length, for the vault's search; the online game it was, for the match history)
+        let beats = sc64_replay::header(&body).map(|h| sc64_replay::stream(&body, h.stream_offset).beats as i64).unwrap_or(0);
+        let db = app.db.lock().unwrap();
+        db.set_replay_beats(id, beats);
+        if let Some(g) = &game {
+            db.link_replay(g, id);
+        }
+    }
+    if new {
+        let dir = app.data.join("replays");
+        let write = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{}.SCFAReplay", id)), &body));
+        if let Err(e) = write {
+            app.db.lock().unwrap().drop_replay(id);
+            return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("The replay could not be kept: {}", e)));
+        }
+        println!("sc64-server: {} put replay {} in the vault ({} bytes)", user.name, id, body.len());
+    }
+    Ok(Json(json!({ "id": id, "new": new })))
+}
+
+async fn replay_file(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Response, ApiError> {
+    auth(&app, &headers)?;
+    let r = app.db.lock().unwrap().replay(id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "No such replay.".into()))?;
+    let bytes = std::fs::read(app.data.join("replays").join(format!("{}.SCFAReplay", r.id)))
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "That replay's file is missing.".into()))?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"vault-{}.SCFAReplay\"", r.id))],
+        Body::from(bytes),
+    )
+        .into_response())
+}
+
+async fn updates(State(app): State<Arc<App>>) -> Res {
+    let text = std::fs::read_to_string(app.data.join("files").join("manifest.json")).unwrap_or_else(|_| "{}".into());
+    let v: Value = serde_json::from_str(&text).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("manifest.json: {}", e)))?;
+    Ok(Json(v))
+}
+
+async fn file(State(app): State<Arc<App>>, Path(name): Path<String>) -> Result<Response, ApiError> {
+    if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) || name == "manifest.json" {
+        return Err(ApiError(StatusCode::NOT_FOUND, "No such file.".into()));
+    }
+    let path = app.data.join("files").join(&name);
+    let file = tokio::fs::File::open(&path).await.map_err(|_| ApiError(StatusCode::NOT_FOUND, "No such file.".into()))?;
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    // (sent in pieces, not read whole: a game build is tens of MB)
+    let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024));
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_LENGTH, len.to_string())], body).into_response())
+}
