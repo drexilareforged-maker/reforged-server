@@ -1,4 +1,8 @@
-# The SupCom 64 server
+# Reforged Alliance: the server
+
+The online server of Reforged Alliance, an unofficial fan project for Supreme Commander: Forged Alliance.
+
+## The program
 
 One program, `sc64-server`: accounts by invite code, lobbies (open, or locked with a code), the lobby list, the relay for the games' traffic, the replay vault, and the files launchers update from. It holds no game files. Written 2026-11-30 (step 6).
 
@@ -121,7 +125,7 @@ What the launchers' new calls are is listed at the top of `src/more.rs`. What ch
 
 ## The rest of Reforged
 
-The game: [Supreme-Commander-Reforged](https://github.com/drexilareforged-maker/Supreme-Commander-Reforged). The launcher:
+The game: [Reforged-Alliance](https://github.com/drexilareforged-maker/Reforged-Alliance). The launcher:
 [reforged-launcher](https://github.com/drexilareforged-maker/reforged-launcher). Downloads: [reforgedalliance.com](https://reforgedalliance.com).
 
 ## How Reforged is made
