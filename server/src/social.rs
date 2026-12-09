@@ -1,4 +1,4 @@
-// Server 0.5.0 (2026-12-01 night, the user: "do ... the launcher and online stuff we haven't done yet"):
+// Server 0.5.0 (requested: the launcher and online features of the list not built yet):
 //   POST /api/v1/password {old, new}                 a signed-in player changes their password
 //   POST /api/v1/password/reset {name, code, new}    a password set anew with a one-time code from an admin
 //                                                    (`sc64-server reset-code NAME`, or the launcher's admin tools)

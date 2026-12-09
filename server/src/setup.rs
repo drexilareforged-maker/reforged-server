@@ -1,5 +1,5 @@
-// A launcher lobby's setup (step 6 task E, 2026-11-30, the user: "move the multiplayer lobby to the launcher and not
-// the game. It should be just like skirmish"). The server holds it; every member's launcher shows it as its Skirmish
+// A launcher lobby's setup (step 6 task E; requested: the multiplayer lobby in the launcher, not in the
+// game, working as the Skirmish page does). The server holds it; every member's launcher shows it as its Skirmish
 // page shows a battle, and the host's game is started with it once every player is Ready.
 //   map, its start positions (one slot each), the game options, the sim mods, and each slot: a player (a member of
 //   the lobby), an AI, open or closed, with its faction (0 random, 1-4), team (0 free for all, 1-4) and colour (1-20,
@@ -168,11 +168,7 @@ impl Setup {
         } else if !host_placed {
             s.observers.push(host);
         }
-        for i in 0..s.slots.len() {
-            if matches!(s.slots[i].kind, Kind::Player | Kind::Ai) && s.slots[i].color == 0 {
-                s.slots[i].color = s.free_color();
-            }
-        }
+        s.unique_colors();
         s
     }
 
@@ -220,6 +216,8 @@ impl Setup {
             s.slots.push(slot);
         }
         s.slots.sort_by_key(|x| x.spot);
+        // (0.7.1: a save's seats with one colour twice, or none, shown and started with the first free ones)
+        s.unique_colors();
         s.add_member(host, 0);
         Ok(s)
     }
@@ -243,6 +241,30 @@ impl Setup {
 
     fn free_color(&self) -> u32 {
         DEFAULT_COLORS.iter().copied().chain(1..=COLORS).find(|c| !self.color_taken(*c, None)).unwrap_or(1)
+    }
+
+    /// (0.7.1) Every army's colour its own (requested: no two armies may share a colour; a taken
+    /// colour is locked out): an army whose colour is none, past the list, or an earlier start's takes the first colour
+    /// no army holds. The changes below keep this by themselves; this repairs a setup that arrives otherwise (a skirmish
+    /// setup, a saved game's seats) and is run after every change, so that no path lets two through.
+    pub fn unique_colors(&mut self) {
+        let army = |s: &Slot| matches!(s.kind, Kind::Player | Kind::Ai);
+        let mut used: Vec<u32> = Vec::new();
+        for i in 0..self.slots.len() {
+            if !army(&self.slots[i]) {
+                continue;
+            }
+            let c = self.slots[i].color;
+            if (1..=COLORS).contains(&c) && !used.contains(&c) {
+                used.push(c);
+                continue;
+            }
+            let later: Vec<u32> = self.slots[i + 1..].iter().filter(|s| army(s)).map(|s| s.color).collect();
+            let order = || DEFAULT_COLORS.iter().copied().chain(1..=COLORS);
+            let c = order().find(|c| !used.contains(c) && !later.contains(c)).or_else(|| order().find(|c| !used.contains(c))).unwrap_or(1);
+            self.slots[i].color = c;
+            used.push(c);
+        }
     }
 
     fn to_observers(&mut self, user: i64) {
@@ -275,6 +297,7 @@ impl Setup {
             }
             None => self.observers.push(user),
         }
+        self.unique_colors();
         self.rev += 1;
     }
 
@@ -422,6 +445,7 @@ impl Setup {
         } else {
             return Err("That isn't a change the lobby knows.".into());
         }
+        self.unique_colors();
         self.rev += 1;
         Ok(())
     }
@@ -503,6 +527,7 @@ impl Setup {
                 return Err("That isn't a change the lobby knows.".into());
             }
         }
+        self.unique_colors();
         self.rev += 1;
         Ok(())
     }
@@ -558,6 +583,43 @@ mod tests {
         assert!(s.member_change(9, &json!({ "observe": true })).is_ok());
         assert_eq!((s.slots[2].kind, s.observers.clone()), (Kind::Open, vec![9]));
         assert!(s.member_change(9, &json!({ "team": 2 })).is_err(), "an observer has no army");
+    }
+
+    // (0.7.1: a colour another army holds is locked out)
+    #[test]
+    fn one_colour_one_army() {
+        let distinct = |s: &Setup| {
+            let c: Vec<u32> = s.slots.iter().filter(|x| matches!(x.kind, Kind::Player | Kind::Ai)).map(|x| x.color).collect();
+            c.iter().all(|x| (1..=COLORS).contains(x)) && c.iter().enumerate().all(|(i, x)| !c[..i].contains(x))
+        };
+        // a skirmish setup with one colour four times: the first keeps it, the others take free ones
+        let given = json!({ "slots": [{ "kind": "human", "color": 5 }, { "kind": "ai", "ai": "rush", "color": 5 }, { "kind": "ai", "ai": "tech", "color": 5 }, { "kind": "ai", "ai": "easy", "color": 99 }] });
+        let s = Setup::new("SCMP_009", 4, 7, 1, Some(&given));
+        assert_eq!(s.slots[0].color, 5);
+        assert!(distinct(&s), "{:?}", s.slots.iter().map(|x| x.color).collect::<Vec<_>>());
+        // a saved game's seats with one colour twice, and one with none
+        let resume = json!({ "map": "SCMP_009", "seats": [
+            { "spot": 1, "kind": "player", "user": 7, "name": "Alice", "color": 3 },
+            { "spot": 2, "kind": "player", "user": 8, "name": "Bob", "color": 3 },
+            { "spot": 3, "kind": "ai", "ai": "rush" }] });
+        let s = Setup::resumed(7, &resume).unwrap();
+        assert_eq!(s.slots[0].color, 3);
+        assert!(distinct(&s), "{:?}", s.slots.iter().map(|x| x.color).collect::<Vec<_>>());
+        // every change keeps them apart: an AI put in, a start taken, two swapped
+        let mut s = Setup::new("SCMP_009", 6, 7, 1, Some(&given));
+        for (i, c) in [(1usize, 4u32), (2, 9)] {
+            s.slots[i].color = c;
+        }
+        s.slots[4].color = s.slots[0].color;  // (an open start holding a colour that is taken)
+        assert!(s.host_change(&json!({ "slot": 5, "kind": "ai", "ai": "turtle" })).is_ok());
+        assert!(distinct(&s));
+        s.add_member(8, 2);
+        assert!(distinct(&s));
+        assert!(s.host_change(&json!({ "swap": [1, 6] })).is_ok());
+        assert!(distinct(&s));
+        let host_colour = s.slots[s.slot_of(7).unwrap()].color;
+        assert!(s.member_change(8, &json!({ "color": host_colour })).is_err(), "a taken colour is refused");
+        assert!(distinct(&s));
     }
 
     #[test]

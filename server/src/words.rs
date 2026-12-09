@@ -1,4 +1,4 @@
-// The cuss filter (server 0.7.0, 2026-12-05, the user: "We need a cuss filter same with usernames"):
+// The cuss filter (server 0.7.0; requested: a word filter for chat, as for player names):
 // - chat lines (the Reforged chat, private chats, a lobby's chat) and lobby names show a caught word as stars;
 // - a new account's name with one is refused (src/safety.rs name_allowed).
 // The words: src/words.txt (built in) and <data>/words_blocked.txt (the admin's own; read on every use, so no restart).

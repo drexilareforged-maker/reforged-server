@@ -518,3 +518,58 @@ fn https_certificate_kept() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&data);
 }
+
+// (0.7.1) What the launcher's games list (0.17) shows of each open lobby: its starts filled and open, how long it has
+// been open, its players' average rating; one lobby's details before joining; the battle's time once it is under way.
+#[test]
+fn games_list_cards_and_view() {
+    let s = start("cards");
+    let codes = sc64_server::db::Db::open(&s.data).unwrap().make_invites(3, "test");
+    let api = |p: &str| format!("{}{}", s.base, p);
+    let signup = |i: usize, name: &str| {
+        let (_, v) = call("POST", &api("/api/v1/signup"), None, Some(json!({"invite": codes[i], "name": name, "password": format!("{}-secret", name)})));
+        token_of(&v)
+    };
+    let (alice, bob, carol) = (signup(0, "Alice"), signup(1, "Bob"), signup(2, "Carol"));
+    let lob = |id: u64, what: &str| api(&format!("/api/v1/lobbies/{}/{}", id, what));
+    let skirmish = json!({ "options": { "UnitCap": "2000" }, "mods": [{ "uid": "m-1", "info": { "name": "A mod", "version": 2, "location": "/mods/a" } }],
+        "slots": [{ "kind": "human", "faction": 2, "team": 1, "color": 3 }, { "kind": "ai", "ai": "rush", "faction": 3, "team": 2, "color": 3 }, { "kind": "open" }, { "kind": "open" }] });
+    let (st, made) = call("POST", &api("/api/v1/lobbies"), Some(&alice), Some(json!({"name": "Cards", "map": "SCMP_009", "max_players": 4, "version": "ui-48", "mode": 2, "setup": skirmish})));
+    assert_eq!(st, 200, "{}", made);
+    let id = made["lobby"]["id"].as_u64().unwrap();
+    let (_, j) = call("POST", &api("/api/v1/lobbies/join"), Some(&bob), Some(json!({"id": id, "client": 2, "version": "ui-48", "faction": 4})));
+    assert!(j["lobby"]["setup"].is_object(), "{}", j);
+    let (_, list) = call("GET", &api("/api/v1/lobbies"), Some(&carol), None);
+    let g = &list["lobbies"][0];
+    assert_eq!((g["armies"].as_u64(), g["ais"].as_u64(), g["open"].as_u64(), g["watching"].as_u64(), g["players"].as_u64(), g["max_players"].as_u64()),
+               (Some(3), Some(1), Some(1), Some(0), Some(2), Some(4)), "{}", g);
+    assert!(g["age"].as_u64().is_some() && g["playing_for"].is_null() && g["game"].is_null(), "{}", g);
+    assert!(g["rating"].as_i64().is_some(), "the seated players' average: {}", g);
+    // the details pane's view: each start, the AI by its key, the options, the mods by name; never the code
+    let (st, v) = call("GET", &lob(id, "view"), Some(&carol), None);
+    assert_eq!(st, 200, "{}", v);
+    let l = &v["lobby"];
+    assert_eq!((l["slots"][0]["name"].as_str(), l["slots"][1]["ai"].as_str(), l["slots"][2]["name"].as_str(), l["slots"][3]["kind"].as_str()),
+               (Some("Alice"), Some("rush"), Some("Bob"), Some("open")), "{}", l);
+    assert!(l["slots"][0]["rating"].as_i64().is_some() && l["slots"][1]["rating"].is_null());
+    assert_ne!(l["slots"][0]["color"], l["slots"][1]["color"], "the AI asked for the host's colour: it has another");
+    assert_eq!((l["options"]["UnitCap"].as_str(), l["mods"][0]["name"].as_str()), (Some("2000"), Some("A mod")));
+    assert!(l["code"].is_null() && l["members"].is_null(), "no code, no tickets: {}", l);
+    let (st, _) = call("GET", &lob(id + 100, "view"), Some(&carol), None);
+    assert_eq!(st, 404);
+    let (st, _) = call("GET", &lob(id, "view"), None, None);
+    assert_eq!(st, 401, "signed in only");
+    // a locked lobby: its own members only
+    let (_, locked) = call("POST", &api("/api/v1/lobbies"), Some(&carol), Some(json!({"name": "Locked", "map": "SCMP_009", "locked": true, "version": "ui-48", "mode": 2})));
+    let lid = locked["lobby"]["id"].as_u64().unwrap();
+    assert_eq!(call("GET", &lob(lid, "view"), Some(&bob), None).0, 404);
+    assert_eq!(call("GET", &lob(lid, "view"), Some(&carol), None).0, 200);
+    // the battle under way: how long, and its game's id (the live list's key)
+    let (st, _) = call("POST", &lob(id, "launched"), Some(&alice), None);
+    assert_eq!(st, 200);
+    let (_, list) = call("GET", &api("/api/v1/lobbies"), Some(&carol), None);
+    let g = list["lobbies"].as_array().unwrap().iter().find(|x| x["id"].as_u64() == Some(id)).unwrap().clone();
+    assert_eq!(g["in_game"].as_bool(), Some(true));
+    assert!(g["playing_for"].as_u64().is_some() && g["game"].as_str().map_or(false, |x| x.len() == 16), "{}", g);
+    let _ = std::fs::remove_dir_all(&s.data);
+}

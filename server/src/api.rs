@@ -5,6 +5,7 @@
 //   POST /api/v1/signout
 //   GET  /api/v1/me                                      -> {user, lobby}
 //   GET  /api/v1/lobbies                                 the lobby list: open lobbies only
+//   GET  /api/v1/lobbies/{id}/view                       (0.7.1) one open lobby's starts, options and mods, before joining
 //   POST /api/v1/lobbies  {name, map, locked, max_players, version}   -> {lobby (with its code), ticket}
 //        with mode 2 (a launcher's lobby, task E): also {mode: 2, setup: the host's Skirmish setup, faction}
 //   POST /api/v1/lobbies/join   {id} or {code}, and {client: 2, version, faction} from a launcher of mode 2
@@ -84,6 +85,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/lobbies/{id}/kick", post(kick))
         .route("/api/v1/lobbies/{id}/save", get(lobby_save).post(lobby_save_upload))
         .route("/api/v1/lobbies/{id}/events", get(events))
+        .route("/api/v1/lobbies/{id}/view", get(lobby_view))
         .route("/api/v1/replays", get(replays).post(upload_replay))
         .route("/api/v1/replays/{id}/file", get(replay_file))
         .route("/api/v1/updates", get(updates))
@@ -217,8 +219,11 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
 
 async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
     let user = auth(&app, &headers)?;
-    let mut list = app.lobbies.lock().unwrap().list();
+    let seated = app.lobbies.lock().unwrap().list_seated();
+    let (mut list, seats): (Vec<Value>, Vec<Vec<i64>>) = seated.into_iter().unzip();
     crate::more::rate_list(&app, &mut list);
+    // (0.7.1) the average rating of the players in its starts, for the list's cards and its sort
+    crate::more::rate_average(&app, &mut list, &seats);
     // (0.5.0: a friend's lobby marked, and first)
     let friends: std::collections::HashSet<String> = app.db.lock().unwrap().friends(user.id).into_iter().map(|f| f.1.to_ascii_lowercase()).collect();
     for x in list.iter_mut() {
@@ -227,6 +232,37 @@ async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
     }
     list.sort_by_key(|x| x["friend"] != true);
     Ok(Json(json!({ "lobbies": list })))
+}
+
+// (0.7.1) One open lobby as the launcher's games list shows it before joining (lobby.rs Lobby::view): each player's rating
+// added, and whether the asker's friends are in it
+async fn lobby_view(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>) -> Res {
+    let user = auth(&app, &headers)?;
+    let (mut v, seats) = app.lobbies.lock().unwrap().view_of(id, user.id).map_err(|e| ApiError(StatusCode::NOT_FOUND, e))?;
+    let friends: std::collections::HashSet<String> = app.db.lock().unwrap().friends(user.id).into_iter().map(|f| f.1.to_ascii_lowercase()).collect();
+    {
+        let db = app.db.lock().unwrap();
+        if let Some(slots) = v.get_mut("slots").and_then(Value::as_array_mut) {
+            for x in slots {
+                if let Some(u) = x["user"].as_i64() {
+                    let (r, rated) = db.rating(u);
+                    x["rating"] = json!(r.shown());
+                    x["rated"] = json!(rated);
+                }
+                let f = x["name"].as_str().map_or(false, |n| friends.contains(&n.to_ascii_lowercase()));
+                x["friend"] = json!(f);
+            }
+        }
+        if let Some(h) = v["host"].as_str().and_then(|h| db.user_id(h)) {
+            let (r, rated) = db.rating(h.id);
+            v["host_rating"] = json!(r.shown());
+            v["host_rated"] = json!(rated);
+        }
+    }
+    let mut one = [v];
+    crate::more::rate_average(&app, &mut one, &[seats]);
+    let [v] = one;
+    Ok(Json(json!({ "lobby": v })))
 }
 
 #[derive(Deserialize)]

@@ -1,6 +1,6 @@
-// The chat (server 0.7.0, 2026-12-05, the user: "We need a chat page at the top, once on the page there will be
-// Reforged chat where everyone can type something in, and a private chat where it can be anyone friend or not and you
-// can even invite multiple people into the chat. We need a cuss filter same with usernames"):
+// The chat (server 0.7.0; requested: a Chat page with the Reforged chat open
+// to everyone, private chats with anyone, friend or not, to which several
+// people can be invited, and a word filter as for player names):
 //   GET  /api/v1/chat                                  the rooms this player is in (room 0, the Reforged chat, is
 //                                                      everyone's), who is online now, whom they've blocked, the seq
 //   GET  /api/v1/chat/events?after=SEQ&wait=25         new lines in their rooms, waited for (a long poll, as a lobby's);

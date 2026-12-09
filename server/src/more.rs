@@ -1,6 +1,6 @@
-// Server 0.4.0 (2026-12-01, the user: "Ratings. Player profiles and match history. Replay search and live replays. A
-// map vault, with community maps only and only where the authors allow it. ... A warning before maintenance. Chat
-// mute, report and ban. A status page."). The launchers' API, as api.rs (a token in "Authorization: Bearer"):
+// Server 0.4.0 (requested: ratings, player profiles and match history, replay search and live replays, a
+// map vault of community maps whose authors allow it, a warning before maintenance, chat mute,
+// report and ban, and a status page). The launchers' API, as api.rs (a token in "Authorization: Bearer"):
 //   GET  /api/v1/status                    (no sign-in) the server's state: players online, lobbies, games, versions
 //   GET  /status                           (no sign-in) the same as a page for a browser
 //   GET  /api/v1/players?q=&limit=         the best rated players, or names starting with q
@@ -178,6 +178,20 @@ pub fn rate_lobby(app: &App, v: &mut Value) {
                 m["rated"] = json!(rated);
             }
         }
+    }
+}
+
+/// (0.7.1) Each lobby's average rating: of the players in its starts (`seats`, the list's order), as their ratings show;
+/// none when nobody sits in one
+pub fn rate_average(app: &App, list: &mut [Value], seats: &[Vec<i64>]) {
+    let db = app.db.lock().unwrap();
+    for (x, ids) in list.iter_mut().zip(seats) {
+        if ids.is_empty() {
+            continue;
+        }
+        let sum: i64 = ids.iter().map(|u| db.rating(*u).0.shown() as i64).sum();
+        x["rating"] = json!((sum as f64 / ids.len() as f64).round() as i64);
+        x["rated_players"] = json!(ids.iter().filter(|u| db.rating(**u).1 > 0).count());
     }
 }
 

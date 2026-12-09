@@ -1,5 +1,5 @@
-// Safety for open sign-up (server 0.6.0, 2026-12-05; the user: before going public without invite codes, "lets do all
-// of it"). Switches are files in the data folder, so an admin turns them on or off without a restart (sc64-server
+// Safety for open sign-up (server 0.6.0; all of it requested before sign-up opened without invite
+// codes). Switches are files in the data folder, so an admin turns them on or off without a restart (sc64-server
 // signup open|invite, shared-files approved|open):
 //   <data>/open_signup         present: anyone may make an account (an invite code is still taken when given)
 //   <data>/shared_files_open   present: a lobby passes on any map or mod its host has (as before 0.6.0); absent, the

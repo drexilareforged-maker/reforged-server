@@ -10,7 +10,7 @@
 //     cancels the start, and everyone is back in the lobby.
 // A launcher of one kind can't join a lobby of the other: it is told to update.
 use crate::db::{random_code, User};
-use crate::setup::Setup;
+use crate::setup::{Kind, Setup};
 use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -77,6 +77,8 @@ pub struct Lobby {
     pub events: Vec<Event>,
     pub next_seq: u64,
     pub created: Instant,
+    /// (0.7.1) When the host's game began the battle: the lobby list shows how long it has been played.
+    pub launched_at: Option<Instant>,
     pub changed: tokio::sync::watch::Sender<u64>,
     /// MODE_GAME or MODE_LAUNCHER; the setup (MODE_LAUNCHER); the host pressed Launch and the games are starting.
     pub mode: u32,
@@ -109,15 +111,75 @@ impl Lobby {
     }
 
     /// What the lobby list shows of it.
+    /// (0.7.1, additions a launcher before 0.17 ignores: "age" seconds since it was made, "armies" its players and AIs in
+    /// starts, "ais", "open" starts free, "watching" members without a start, "playing_for" seconds since the battle
+    /// began and "game" its id (the live list's key), while one is under way)
     pub fn summary(&self) -> Value {
         let map = self.setup.as_ref().map(|s| s.map.clone()).unwrap_or_else(|| self.map.clone());
         let max = self.setup.as_ref().map(|s| s.slots.len() as u32).unwrap_or(self.max_players);
-        json!({
+        let mut v = json!({
             "id": self.id, "name": self.name, "host": self.host_name(), "map": map, "players": self.members.len(),
             "max_players": max, "version": self.version, "in_game": self.in_game || self.starting, "locked": self.locked,
             "mode": self.mode, "resume": self.setup.as_ref().map_or(false, |s| s.is_resume()), "mods": self.setup.as_ref().map_or(0, |s| s.mods.len()),
             "queue": self.queue,
-        })
+            "age": self.created.elapsed().as_secs(),
+        });
+        if let Some(s) = &self.setup {
+            let count = |k: Kind| s.slots.iter().filter(|x| x.kind == k).count();
+            v["armies"] = json!(s.armies());
+            v["ais"] = json!(count(Kind::Ai));
+            // (a resumed game's empty seat is free too: anyone may take it)
+            v["open"] = json!(if s.is_resume() { s.slots.iter().filter(|x| x.kind == Kind::Player && x.user.is_none()).count() } else { count(Kind::Open) });
+            v["watching"] = json!(s.observers.len());
+        }
+        if self.in_game {
+            v["playing_for"] = json!(self.launched_at.map_or(0, |t| t.elapsed().as_secs()));
+            v["game"] = json!(self.game);
+        }
+        v
+    }
+
+    /// The players in starts (their accounts): the list's average rating is theirs.
+    pub fn seated(&self) -> Vec<i64> {
+        self.setup.as_ref().map(|s| s.slots.iter().filter(|x| x.kind == Kind::Player).filter_map(|x| x.user).collect()).unwrap_or_default()
+    }
+
+    /// (0.7.1) What a player looking at the lobby list sees of one open lobby before joining it: the list's part, and each
+    /// start as the lobby holds it (who, faction, team, colour; a player by name, an AI by its key), who watches, the
+    /// game options and the mods by name. Not its code or anyone's ticket. The API adds each player's rating.
+    pub fn view(&self) -> Value {
+        let mut v = self.summary();
+        let name_of = |id: i64| self.members.iter().find(|m| m.user.id == id).map(|m| m.user.name.clone());
+        v["host_id"] = json!(self.host);
+        if let Some(s) = &self.setup {
+            v["slots"] = json!(s
+                .slots
+                .iter()
+                .map(|x| {
+                    let mut o = json!({ "spot": x.spot, "kind": x.kind, "faction": x.faction, "team": x.team, "color": x.color });
+                    if x.kind == Kind::Player {
+                        o["user"] = json!(x.user);
+                        o["name"] = json!(x.user.and_then(name_of).unwrap_or_else(|| x.seat_name.clone()));
+                    }
+                    if x.kind == Kind::Ai {
+                        o["ai"] = json!(x.ai);
+                    }
+                    o
+                })
+                .collect::<Vec<_>>());
+            v["observers"] = json!(s.observers.iter().filter_map(|u| name_of(*u)).collect::<Vec<_>>());
+            v["options"] = json!(s.options);
+            v["mods"] = json!(s
+                .mods
+                .iter()
+                .map(|m| {
+                    let info = m.get("info").cloned().unwrap_or(Value::Null);
+                    json!({ "uid": m.get("uid").cloned().unwrap_or(Value::Null), "name": info.get("name").cloned().unwrap_or(Value::Null),
+                            "version": info.get("version").cloned().unwrap_or(Value::Null) })
+                })
+                .collect::<Vec<_>>());
+        }
+        v
     }
 
     /// What its members see: the list's part, its code, and everyone in it (with the setup, each one's Ready and
@@ -256,6 +318,7 @@ impl Lobbies {
             events: Vec::new(),
             next_seq: 0,
             created: Instant::now(),
+            launched_at: None,
             changed,
             mode,
             setup,
@@ -510,6 +573,7 @@ impl Lobbies {
         if let Some(l) = self.map.get_mut(&id) {
             if !l.in_game {
                 l.in_game = true;
+                l.launched_at = Some(Instant::now());
                 l.starting = false;
                 l.launch_members = l.members.iter().map(|m| m.user.clone()).collect();
                 l.push("launched", None);
@@ -544,9 +608,23 @@ impl Lobbies {
 
     /// The lobby list: open lobbies, newest first (games under way too, marked, but never locked ones).
     pub fn list(&self) -> Vec<Value> {
+        self.list_seated().into_iter().map(|(v, _)| v).collect()
+    }
+
+    /// (0.7.1) The list, each with the players in its starts (for their average rating, read once this lock is let go)
+    pub fn list_seated(&self) -> Vec<(Value, Vec<i64>)> {
         let mut v: Vec<&Lobby> = self.map.values().filter(|l| !l.closed && !l.locked).collect();
         v.sort_by(|a, b| b.id.cmp(&a.id));
-        v.iter().map(|l| l.summary()).collect()
+        v.iter().map(|l| (l.summary(), l.seated())).collect()
+    }
+
+    /// (0.7.1) One lobby as the list's details pane shows it (Lobby::view), and the players in its starts: an open one,
+    /// or a locked one to its own members. Err: why not.
+    pub fn view_of(&self, id: u64, user_id: i64) -> Result<(Value, Vec<i64>), String> {
+        match self.map.get(&id) {
+            Some(l) if !l.closed && (!l.locked || l.member(user_id).is_some()) => Ok((l.view(), l.seated())),
+            _ => Err("That game is no longer open.".into()),
+        }
     }
 
     /// (0.5.0) The battles under way that `user_id` was in when they began and has left since: they may come back.
