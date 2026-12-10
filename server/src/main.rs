@@ -15,6 +15,10 @@
 //   sc64-server keygen <key file>       a new update-signing key (keep it on your own PC); prints its public half
 //   sc64-server sign <key file> launcher|game <version> <file> [--notes <text>]
 //                                       the file's entry for the update manifest (its SHA-256, size and signature)
+//   sc64-server sign-mod <key file> <zip> --folder F --uid U --version V --url URL --content HASH --unpacked N
+//                                       (0.7.2, the mod vault) a vault mod's signature for the update manifest's "mods"
+//                                       (tools/vault_pack.py makes the rest of its entry; the launcher checks it:
+//                                       launcher/online/src/vault.rs)
 use ed25519_dalek::{Signer, SigningKey};
 use sc64_server::db::{hex, unhex, Db};
 use std::path::PathBuf;
@@ -26,7 +30,8 @@ fn usage() -> ! {
          sc64-server mute NAME [--hours N] | unmute NAME | admin NAME on|off | reports [--all] | report-done ID   [--data DIR]\n       \
          sc64-server maps [--all] | approve-map ID | reject-map ID [--note T] | notice TEXT [--minutes N] | notice --clear | games   [--data DIR]\n       \
          sc64-server signup open|invite | shared-files approved|open | approve-mod ZIP|HASH [--name T] | mod-requests | bad-names   [--data DIR]
-                sc64-server keygen KEYFILE | sign KEYFILE launcher|game VERSION FILE [--notes TEXT]"
+                sc64-server keygen KEYFILE | sign KEYFILE launcher|game VERSION FILE [--notes TEXT]
+                sc64-server sign-mod KEYFILE ZIP --folder F --uid U --version V --url URL --content HASH --unpacked N"
     );
     std::process::exit(2)
 }
@@ -319,6 +324,38 @@ fn main() {
                 "{}",
                 serde_json::json!({ "version": version, "file": name, "sha256": sha, "bytes": content.len(), "sig": hex(&key.sign(statement.as_bytes()).to_bytes()),
                                     "notes": opt("--notes").unwrap_or_default() })
+            );
+        }
+        "sign-mod" => {
+            // (0.7.2, 2026-12-09 night: the mod vault) A vault mod's entry for the update manifest's "mods": the zip's
+            // SHA-256 and size (read here, as `sign` reads a file) and the key's signature over the statement
+            // "sc64-vault-mod\n<folder>\n<uid>\n<version>\n<sha256>\n<bytes>\n<content>\n<unpacked>\n<url>" (the
+            // launcher checks it: launcher/online/src/vault.rs). The content hash and the unpacked size are given (the
+            // vault tool, tools/vault_pack.py, works them out from the mod's folder and the zip).
+            let (Some(keyfile), Some(file)) = (words.get(1), words.get(2)) else { usage() };
+            let need = |name: &str| opt(name).unwrap_or_else(|| usage());
+            let (folder, uid, version, url, content) = (need("--folder"), need("--uid"), need("--version"), need("--url"), need("--content").to_ascii_lowercase());
+            let unpacked: u64 = need("--unpacked").parse().unwrap_or_else(|_| usage());
+            let plain = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            if !plain(&folder, 64) || folder.starts_with('.') || folder.contains("..") || !plain(&uid, 80) || !plain(&version, 20) {
+                fail("the folder, uid and version are plain names (letters, digits, ._-)");
+            }
+            if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                fail("the address is an https one");
+            }
+            if content.len() != 64 || !content.chars().all(|c| c.is_ascii_hexdigit()) || unpacked == 0 {
+                fail("the content hash is 64 hex digits and the unpacked size more than 0");
+            }
+            let bytes = unhex(std::fs::read_to_string(keyfile).expect("the key file").trim()).filter(|b| b.len() == 32).expect("a 32-byte key in hex");
+            let key = SigningKey::from_bytes(&bytes.try_into().unwrap());
+            let zip = std::fs::read(file).expect("the zip to sign");
+            let sha = hex(&<sha2::Sha256 as sha2::Digest>::digest(&zip));
+            let statement = format!("sc64-vault-mod\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", folder, uid, version, sha, zip.len(), content, unpacked, url);
+            let name = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::json!({ "folder": folder, "uid": uid, "version": version, "url": url, "file": name, "sha256": sha, "bytes": zip.len(),
+                                    "content": content, "unpacked": unpacked, "sig": hex(&key.sign(statement.as_bytes()).to_bytes()) })
             );
         }
         _ => usage(),

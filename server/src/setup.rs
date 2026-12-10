@@ -323,6 +323,12 @@ impl Setup {
             if !v.is_null() {
                 option_value(v)?;
             }
+            // (2026-12-10) An online game never has cheats: the launcher's Cheats option is the Skirmish page's alone
+            // (its data.js CheatsEnabled, skirmishOnly, which no lobby sends), so only a hand-made request could set it;
+            // the engine would otherwise start every player's game with the cheat tools on.
+            if k == "CheatsEnabled" && !v.is_null() && v.as_str() != Some("false") {
+                return Err("Cheats are for Skirmish games only.".into());
+            }
         }
         let new_keys = o.iter().filter(|(k, v)| !v.is_null() && !self.options.contains_key(*k)).count();
         if self.options.len() + new_keys > MAX_OPTIONS {
@@ -640,6 +646,9 @@ mod tests {
         assert!(s.host_change(&json!({ "options": { "UnitCap": "4000", "Victory": null } })).is_ok());
         assert_eq!(s.options.get("UnitCap"), Some(&json!("4000")));
         assert!(s.host_change(&json!({ "options": { "UnitCap": { "a": 1 } } })).is_err());
+        assert!(s.host_change(&json!({ "options": { "CheatsEnabled": "true" } })).is_err(), "no cheats online");
+        assert!(s.host_change(&json!({ "options": { "CheatsEnabled": "false", "SC64AITakeover": "teammate" } })).is_ok());
+        assert_eq!(s.options.get("SC64AITakeover"), Some(&json!("teammate")));
         assert!(s.host_change(&json!({ "map": "SCMP_001", "spots": 2 })).is_ok());
         assert_eq!((s.map.as_str(), s.slots.len()), ("SCMP_001", 2));
         assert!(s.host_change(&json!({ "map": "../x", "spots": 2 })).is_err());
