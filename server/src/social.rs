@@ -10,7 +10,7 @@
 //   POST /api/v1/lobbies/{id}/want {kind, name}      a member lacks the lobby's map or a mod: the host's launcher is told
 //   GET|POST /api/v1/lobbies/{id}/files?kind=&name=  the host's launcher sends it (a zip of its folder); members fetch it
 //   Admins: POST /api/v1/admin/reset {name} -> {code}; GET /api/v1/admin/crashes; GET /api/v1/admin/crashes/{id}
-use crate::api::{auth, bad, clean, too_many_tries, ApiError, Res};
+use crate::api::{auth, bad, clean, client_ip, too_many_tries, ApiError, Res};
 use crate::db::{hex, now, random_code, Db, User};
 use crate::App;
 use axum::body::{Body, Bytes};
@@ -143,9 +143,9 @@ fn good_password(p: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn password(State(app): State<Arc<App>>, headers: HeaderMap, ConnectInfo(ip): ConnectInfo<SocketAddr>, Json(b): Json<PasswordChange>) -> Res {
+async fn password(State(app): State<Arc<App>>, headers: HeaderMap, ConnectInfo(peer): ConnectInfo<SocketAddr>, Json(b): Json<PasswordChange>) -> Res {
     let user = auth(&app, &headers)?;
-    if too_many_tries(&app, ip) {
+    if too_many_tries(&app, client_ip(peer, &headers)) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
     good_password(&b.new)?;
@@ -168,8 +168,8 @@ struct PasswordReset {
     new: String,
 }
 
-async fn password_reset(State(app): State<Arc<App>>, ConnectInfo(ip): ConnectInfo<SocketAddr>, Json(b): Json<PasswordReset>) -> Res {
-    if too_many_tries(&app, ip) {
+async fn password_reset(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(b): Json<PasswordReset>) -> Res {
+    if too_many_tries(&app, client_ip(peer, &headers)) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
     good_password(&b.new)?;

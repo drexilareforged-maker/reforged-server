@@ -4,10 +4,12 @@
 pub mod api;
 pub mod chat;
 pub mod db;
+pub mod downloads;
 pub mod games;
 pub mod live;
 pub mod lobby;
 pub mod more;
+pub mod problems;
 pub mod ratings;
 pub mod records;
 pub mod relay;
@@ -44,6 +46,8 @@ pub struct App {
     pub chat_tx: tokio::sync::watch::Sender<i64>,
     /// (0.7.0) Each player's chat lines in the last minute (at most 5 in 10 seconds, 20 a minute)
     pub chat_sent: Mutex<HashMap<i64, Vec<Instant>>>,
+    /// (0.7.3) The launchers' problem reports from each address in the last hour (src/problems.rs; memory only)
+    pub problem_limits: Mutex<problems::Limits>,
 }
 
 pub fn hash_password(password: &str) -> String {
@@ -117,9 +121,11 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         queue: Mutex::new(social::Queue::default()),
         chat_tx: tokio::sync::watch::channel(0i64).0,
         chat_sent: Mutex::new(HashMap::new()),
+        problem_limits: Mutex::new(problems::Limits::default()),
     });
     more::backfill_replay_lengths(&app);
-    // (0.6.0) old replays let go, at the start and every six hours (src/safety.rs)
+    // (0.6.0) old replays let go, at the start and every six hours (src/safety.rs); (0.7.3) and the problem reports
+    // older than problems::KEEP_DAYS days (so at least once a day)
     {
         let app = app.clone();
         tokio::spawn(async move {
@@ -130,6 +136,10 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
                 }
                 if n > 0 {
                     println!("sc64-server: {} old replays let go", n);
+                }
+                let reports = problems::sweep(&app.data, db::now().div_euclid(86_400));
+                if reports > 0 {
+                    println!("sc64-server: {} problem reports older than {} days let go", reports, problems::KEEP_DAYS);
                 }
                 tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
             }

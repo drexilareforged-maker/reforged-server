@@ -161,7 +161,12 @@ fn ratings_history_live_vault_moderation() {
         (id, ev["lobby"]["game"].as_str().unwrap().to_string())
     };
     let (duel, game) = one_v_one(&alice, &bob, json!([{ "kind": "human", "faction": 1, "team": 0 }, { "kind": "open" }]));
-    let (_, games) = call("GET", &api("/api/v1/games"), Some(&dave), None);
+    // (0.7.3) a game is seen by its players (and the admins), not by everyone
+    let (_, none) = call("GET", &api("/api/v1/games"), Some(&dave), None);
+    assert_eq!(none["games"].as_array().unwrap().len(), 0, "a stranger sees none of their games: {}", none);
+    let (_, admin_view) = call("GET", &api("/api/v1/games"), Some(&carol), None);
+    assert_eq!(admin_view["games"].as_array().unwrap().len(), 1, "an admin sees every game");
+    let (_, games) = call("GET", &api("/api/v1/games"), Some(&alice), None);
     let g = &games["games"][0];
     assert_eq!((g["status"].as_str(), g["armies"].as_array().unwrap().len()), (Some("playing"), 2));
     assert_eq!((g["armies"][0]["user"].as_i64(), g["armies"][1]["user"].as_i64()), (Some(alice_id), Some(bob_id)));
@@ -205,12 +210,23 @@ fn ratings_history_live_vault_moderation() {
     // its replay in the vault: linked to the game, its length known, found by the search
     let (st, up) = call_bytes("POST", &api(&format!("/api/v1/replays?game={}", game)), &alice, &replay(9000));
     assert_eq!(st, 200, "{}", up);
-    let (_, found) = call("GET", &api("/api/v1/replays?player=Bob"), Some(&dave), None);
+    // (0.7.3) found by the game's players (Bob didn't send it: he sees it as its player), not by a stranger
+    let (_, found) = call("GET", &api("/api/v1/replays?player=Bob"), Some(&bob), None);
     assert_eq!((found["replays"][0]["minutes"].as_f64(), found["replays"][0]["rated"].as_bool()), (Some(15.0), Some(true)), "{}", found);
-    assert_eq!(call("GET", &api("/api/v1/replays?player=Dave"), Some(&dave), None).1["replays"].as_array().unwrap().len(), 0);
-    assert_eq!(call("GET", &api("/api/v1/replays?min_minutes=20"), Some(&dave), None).1["replays"].as_array().unwrap().len(), 0);
-    assert_eq!(call("GET", &api("/api/v1/replays?map=SCMP_009&days=1"), Some(&dave), None).1["replays"].as_array().unwrap().len(), 1);
-    assert_eq!(call("GET", &api("/api/v1/players/Bob"), Some(&dave), None).1["recent"][0]["replay"], up["id"]);
+    assert_eq!(call("GET", &api("/api/v1/replays?player=Dave"), Some(&bob), None).1["replays"].as_array().unwrap().len(), 0);
+    assert_eq!(call("GET", &api("/api/v1/replays?min_minutes=20"), Some(&bob), None).1["replays"].as_array().unwrap().len(), 0);
+    assert_eq!(call("GET", &api("/api/v1/replays?map=SCMP_009&days=1"), Some(&bob), None).1["replays"].as_array().unwrap().len(), 1);
+    for q in ["", "?player=Bob", "?map=SCMP_009&days=1", "?q=Duel"] {
+        assert_eq!(call("GET", &api(&format!("/api/v1/replays{}", q)), Some(&dave), None).1["replays"].as_array().unwrap().len(), 0, "a stranger, {}", q);
+    }
+    let rid = up["id"].as_i64().unwrap();
+    assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", rid)), Some(&dave), None).0, 404, "a stranger gets no file");
+    assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", rid)), Some(&bob), None).0, 200, "a player of the game does");
+    assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", rid)), Some(&carol), None).0, 200, "an admin does");
+    assert_eq!(call("GET", &api("/api/v1/replays"), Some(&carol), None).1["replays"].as_array().unwrap().len(), 1, "an admin sees every replay");
+    assert_eq!(call("GET", &api("/api/v1/players/Bob"), Some(&alice), None).1["recent"][0]["replay"], up["id"]);
+    let (_, pd) = call("GET", &api("/api/v1/players/Bob"), Some(&dave), None);
+    assert_eq!((pd["recent"].as_array().unwrap().len(), pd["games"].as_i64()), (0, Some(1)), "no games together; the record's totals stay: {}", pd);
     call("POST", &lob(duel, "leave"), Some(&alice), None);
     call("POST", &lob(duel, "leave"), Some(&bob), None);
 
@@ -220,6 +236,24 @@ fn ratings_history_live_vault_moderation() {
                       Some(json!({"results": [{ "army": 2, "result": "defeat", "seq": 1 }, { "army": 1, "result": "victory", "seq": 2 }], "beats": 5000})));
     assert_eq!((r["status"].as_str(), r["rated"].as_bool(), r["why"].as_str()), (Some("done"), Some(false), Some("An AI played.")));
     call("POST", &lob(ai_lobby, "leave"), Some(&dave), None);
+
+    // (0.7.3) the match history: each player's own games; with ?player=, the games both played in
+    let count = |token: Option<&str>, q: &str| -> usize {
+        let (st, v) = call("GET", &api(&format!("/api/v1/games{}", q)), token, None);
+        assert_eq!(st, 200, "{} {}", q, v);
+        v["games"].as_array().unwrap().len()
+    };
+    assert_eq!(count(Some(&dave), ""), 1, "Dave's own game");
+    assert_eq!(count(Some(&dave), "?player=Dave"), 1, "his own name: all his games");
+    assert_eq!(count(Some(&dave), "?player=Alice"), 0, "none together");
+    assert_eq!(count(Some(&alice), "?player=Bob"), 1, "the duel, together");
+    assert_eq!(count(Some(&bob), "?player=Dave"), 0);
+    assert_eq!(count(Some(&carol), ""), 2, "an admin: every game");
+    assert_eq!(count(Some(&carol), "?player=Dave"), 1, "an admin: Dave's");
+    assert_eq!(count(None, ""), 0, "no sign-in: an empty list, not an error");
+    assert_eq!(call("GET", &api("/api/v1/players/Dave"), Some(&dave), None).1["recent"].as_array().unwrap().len(), 1, "his own page: his games");
+    assert_eq!(call("GET", &api("/api/v1/players/Dave"), Some(&alice), None).1["recent"].as_array().unwrap().len(), 0);
+    assert_eq!(call("GET", &api("/api/v1/players/Dave"), Some(&carol), None).1["recent"].as_array().unwrap().len(), 1, "an admin sees his games");
 
     // --- the map vault: waits for an admin; the original game's maps refused ---
     let map = zip(&[("Test Fields/", b""), ("Test Fields/Test Fields.scmap", b"map bytes"), ("Test Fields/Test Fields_scenario.lua", b"ScenarioInfo = {}")]);

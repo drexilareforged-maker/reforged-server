@@ -244,6 +244,7 @@ pub fn prune_replays(db: &rusqlite::Connection, data: &Path) -> usize {
     ids.dedup();
     for id in &ids {
         let _ = db.execute("DELETE FROM replays WHERE id = ?1", [id]);
+        let _ = db.execute("DELETE FROM replay_access WHERE replay_id = ?1", [id]);
         let _ = std::fs::remove_file(data.join("replays").join(format!("{}.SCFAReplay", id)));
     }
     ids.len()

@@ -213,12 +213,20 @@ fn accounts_lobbies_relay_vault() {
     assert_eq!((third["id"].as_i64(), third["new"].as_bool()), (Some(game_replay), Some(false)), "a shorter one doesn't: {}", third);
     let (st, e) = call_bytes("POST", &api(&format!("/api/v1/replays?game={}", game)), &bob, &long[..4000]);
     assert!(st == 403 && e["error"].as_str().unwrap().contains("weren't in that game"), "{}", e);
+    // (0.7.3) seen by the game's players only (Alice's copy was replaced by Carol's: she still sees it); a stranger
+    // gets an empty list and no file
     let (_, list) = call("GET", &api("/api/v1/replays"), Some(&bob), None);
+    assert_eq!(list["replays"].as_array().unwrap().len(), 0, "a stranger sees none of their replays: {}", list);
+    assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", game_replay)), Some(&bob), None).0, 404);
+    let (_, list) = call("GET", &api("/api/v1/replays"), Some(&alice), None);
     assert_eq!(list["replays"].as_array().unwrap().len(), 1);
     let g0 = &list["replays"][0];
     assert_eq!((g0["title"].as_str(), g0["map"].as_str(), g0["players"].as_str(), g0["uploader"].as_str(), g0["size"].as_u64()),
                (Some("Private: Alice, Carol"), Some("SCMP_007"), Some("Alice,Carol"), Some("Carol"), Some(long.len() as u64)));
-    assert_eq!(get_bytes(&api(&format!("/api/v1/replays/{}/file", game_replay)), &bob), long);
+    assert_eq!(get_bytes(&api(&format!("/api/v1/replays/{}/file", game_replay)), &alice), long);
+    assert_eq!(get_bytes(&api(&format!("/api/v1/replays/{}/file", game_replay)), &carol), long);
+    let (st, nobody) = call("GET", &api("/api/v1/replays"), None, None);
+    assert_eq!((st, nobody["replays"].as_array().map(|a| a.len())), (200, Some(0)), "no sign-in: an empty list, not an error");
 
     // the vault: FA replays only; listed and fetched back
     let (st, _) = call_bytes("POST", &api("/api/v1/replays?title=x"), &alice, b"not a replay at all");
@@ -228,13 +236,24 @@ fn accounts_lobbies_relay_vault() {
     let (st, up) = call_bytes("POST", &api("/api/v1/replays?title=Alice%20vs%20Carol&map=SCMP_007&players=Alice,Carol"), &alice, &replay);
     assert_eq!(st, 200, "{}", up);
     let id = up["id"].as_i64().unwrap();
+    // (0.7.3) a replay put in by hand: its uploader's only (the names in players= grant nothing); one who puts in the
+    // same file sees it too
+    let (_, list) = call("GET", &api("/api/v1/replays"), Some(&carol), None);
+    assert_eq!(list["replays"].as_array().unwrap().len(), 1, "before Carol puts the same file in: only the game's: {}", list);
     let (_, again) = call_bytes("POST", &api("/api/v1/replays?title=again"), &carol, &replay);
     assert_eq!((again["id"].as_i64(), again["new"].as_bool()), (Some(id), Some(false)), "the same file once");
-    let (_, list) = call("GET", &api("/api/v1/replays"), Some(&bob), None);
+    let (_, list) = call("GET", &api("/api/v1/replays"), Some(&carol), None);
     let r0 = &list["replays"][0];
     assert_eq!((r0["title"].as_str(), r0["map"].as_str(), r0["uploader"].as_str()), (Some("Alice vs Carol"), Some("SCMP_007"), Some("Alice")));
-    let back = get_bytes(&api(&format!("/api/v1/replays/{}/file", id)), &bob);
+    let back = get_bytes(&api(&format!("/api/v1/replays/{}/file", id)), &carol);
     assert_eq!(back, replay);
+    let mut named = b"Supreme Commander v1.50.3840\r\n\x00".to_vec();
+    named.extend((0..4000u32).map(|i| (i % 239) as u8));
+    let (st, up2) = call_bytes("POST", &api("/api/v1/replays?title=Alice%20vs%20Bob&map=SCMP_009&players=Alice,Bob"), &alice, &named);
+    assert_eq!(st, 200, "{}", up2);
+    assert_eq!(call("GET", &api("/api/v1/replays?player=Bob"), Some(&bob), None).1["replays"].as_array().unwrap().len(), 0, "named in players=, not shared");
+    assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", up2["id"].as_i64().unwrap())), Some(&bob), None).0, 404);
+    assert_eq!(call("GET", &api("/api/v1/replays"), Some(&alice), None).1["replays"].as_array().unwrap().len(), 3, "the uploader sees all of hers");
 
     // the host leaves a game under way: the lobby stays for the player still in it, and the relay with it; it
     // closes with the last player

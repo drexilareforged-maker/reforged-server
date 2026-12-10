@@ -16,7 +16,8 @@
 //   POST /api/v1/maps?folder=&name=&author=&players=&size=&version=&description=&permission=author|allowed&note=
 //                                          a map's folder as a zip (vault.rs checks it); it waits for an admin
 //   GET  /api/v1/maps/{id}/file   GET|POST /api/v1/maps/{id}/preview (a PNG, the uploader's)
-//   POST /api/v1/reports {name, reason}    a player reported, with the lobby's last chat lines
+//   POST /api/v1/reports {name, reason}    a player reported, with the lobby's last chat lines (0.7.3: routed in
+//                                          problems.rs, which also takes the launcher's problem reports on that path)
 //   Admins (users.admin; `sc64-server admin NAME on`):
 //   GET  /api/v1/admin/reports[?all=1]     POST /api/v1/admin/reports/{id}/done
 //   POST /api/v1/admin/mute {name, hours}  POST /api/v1/admin/ban {name, days, reason}   POST /api/v1/admin/unban {name}
@@ -54,7 +55,8 @@ pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
         .route("/api/v1/maps", get(maps).post(map_upload).layer(DefaultBodyLimit::max(crate::vault::MAX_ZIP + 4096)))
         .route("/api/v1/maps/{id}/file", get(map_file))
         .route("/api/v1/maps/{id}/preview", get(map_preview).post(map_preview_upload))
-        .route("/api/v1/reports", post(report))
+        // (0.7.3: POST /api/v1/reports is routed in problems.rs, which also takes the launcher's problem reports there,
+        //  and hands a player's report, {name, reason}, to report_player below)
         .route("/api/v1/admin/reports", get(admin_reports))
         .route("/api/v1/admin/reports/{id}/done", post(admin_report_done))
         .route("/api/v1/admin/mute", post(admin_mute))
@@ -259,15 +261,21 @@ async fn game_result(State(app): State<Arc<App>>, headers: HeaderMap, Path(game)
     Ok(Json(json!({ "status": g.status, "rated": g.rated, "why": g.why })))
 }
 
+// (0.7.3) Only the games the caller played in (with ?player=, the ones both played in); admins see all. Without a
+// sign-in an empty list, not an error (a launcher not updated yet shows an empty list).
 async fn games(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
-    auth(&app, &headers)?;
+    if crate::api::token_of(&headers).is_none() {
+        return Ok(Json(json!({ "games": [] })));
+    }
+    let me = auth(&app, &headers)?;
     let limit = q.get("limit").and_then(|s| s.parse::<i64>().ok()).unwrap_or(50).clamp(1, 200);
     let db = app.db.lock().unwrap();
     let who = match q.get("player").filter(|p| !p.is_empty()) {
         Some(p) => Some(db.user_id(p).ok_or_else(|| not_found("No player has that name."))?.id),
         None => None,
     };
-    Ok(Json(json!({ "games": db.games(who, limit) })))
+    let admin = db.is_admin(me.id);
+    Ok(Json(json!({ "games": db.games_seen(me.id, admin, who, limit) })))
 }
 
 async fn players(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
@@ -287,7 +295,8 @@ async fn player(State(app): State<Arc<App>>, headers: HeaderMap, Path(name): Pat
             p.as_object_mut().unwrap().remove(k);
         }
     }
-    p["recent"] = json!(db.games(Some(id), 20));
+    // (0.7.3) their last games: only those the caller played in too (their own page: all theirs; admins: all)
+    p["recent"] = json!(db.games_seen(me.id, db.is_admin(me.id), Some(id), 20));
     p["you"] = json!(id == me.id);
     drop(db);
     p["online"] = json!(app.seen.lock().unwrap().get(&id).map_or(false, |t| t.0.elapsed() < Duration::from_secs(120)));
@@ -449,8 +458,10 @@ struct Report {
     reason: String,
 }
 
-async fn report(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Report>) -> Res {
-    let user = auth(&app, &headers)?;
+/// A signed-in player's report of another player (POST /api/v1/reports {name, reason}; problems.rs routes the path)
+pub(crate) fn report_player(app: &App, headers: &HeaderMap, body: Value) -> Res {
+    let user = auth(app, headers)?;
+    let b: Report = serde_json::from_value(body).map_err(|_| bad("Name the player and say what happened."))?;
     let reason = clean(&b.reason, 500);
     if reason.len() < 3 {
         return Err(bad("Say what happened."));
@@ -481,7 +492,7 @@ async fn report(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<R
     Ok(Json(json!({ "id": id })))
 }
 
-fn admin(app: &App, headers: &HeaderMap) -> Result<crate::db::User, ApiError> {
+pub(crate) fn admin(app: &App, headers: &HeaderMap) -> Result<crate::db::User, ApiError> {
     let user = auth(app, headers)?;
     if !app.db.lock().unwrap().is_admin(user.id) {
         return Err(forbidden("That's for the server's admins."));

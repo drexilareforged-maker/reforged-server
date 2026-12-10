@@ -29,7 +29,11 @@
 //        or ?game=<a lobby's game id>                    an online game's, from one of its players: one kept a game
 //   GET  /api/v1/replays/{id}/file
 //   GET  /api/v1/updates                                 the newest launcher and game build (<data>/files/manifest.json)
-//   GET  /files/{name}                                   a file the manifest names (<data>/files/<name>)
+//   GET  /files/{name}                                   a file the manifest names (<data>/files/<name>); (0.7.3) each
+//        download counted per file per day, nothing else (downloads.rs)
+// (0.7.3) /api/v1/status, /api/v1/updates, /api/v1/reports (problems.rs) and /files/* are also reached through
+// https://reforgedalliance.com: Caddy on this machine passes them on from 127.0.0.1 with X-Forwarded-For; client_ip below
+// is the address every limit counts.
 use crate::db::{hex, valid_name, User};
 use crate::lobby::NewLobby;
 use crate::App;
@@ -43,7 +47,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -90,7 +94,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/replays/{id}/file", get(replay_file))
         .route("/api/v1/updates", get(updates))
         .route("/files/{name}", get(file));
-    crate::chat::routes(crate::social::routes(crate::more::routes(r)))
+    crate::downloads::routes(crate::problems::routes(crate::chat::routes(crate::social::routes(crate::more::routes(r)))))
         .layer(DefaultBodyLimit::max(MAX_REPLAY + 4096))
         .with_state(app)
 }
@@ -107,15 +111,51 @@ pub fn auth(app: &App, headers: &HeaderMap) -> Result<User, ApiError> {
     Ok(user)
 }
 
+/// (0.7.3) The address a request comes from, for the limits: the connection's own, or for a connection from 127.0.0.1
+/// (Caddy on this machine, the second route through https://reforgedalliance.com) the address Caddy put in
+/// X-Forwarded-For. The header is ignored from any other connection, so nobody names their own address.
+pub fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    forwarded_for(peer, headers).unwrap_or_else(|| canonical(peer.ip()))
+}
+
+/// For a connection from 127.0.0.1 only: the last address in its last X-Forwarded-For header (the one the proxy itself
+/// added; anything a player sent ahead of it is further left). None from anywhere else, or without a readable address.
+pub fn forwarded_for(peer: SocketAddr, headers: &HeaderMap) -> Option<IpAddr> {
+    if canonical(peer.ip()) != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+        return None;
+    }
+    let last = headers.get_all("x-forwarded-for").iter().last()?.to_str().ok()?;
+    last.rsplit(',').next()?.trim().parse::<IpAddr>().ok().map(canonical)
+}
+
+/// An IPv4 address written as IPv6 (::ffff:a.b.c.d) as itself
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+/// The key a limit counts under: an IPv4 address, or an IPv6 address's /64 (one home's network)
+pub fn ip_key(ip: IpAddr) -> String {
+    match canonical(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
 /// Sign-in and sign-up tries per address: 20 in 10 minutes.
-pub fn too_many_tries(app: &App, ip: SocketAddr) -> bool {
+pub fn too_many_tries(app: &App, ip: IpAddr) -> bool {
     let mut tries = app.tries.lock().unwrap();
     let now = Instant::now();
     tries.retain(|_, v: &mut Vec<Instant>| {
         v.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
         !v.is_empty()
     });
-    let v = tries.entry(ip.ip().to_string()).or_default();
+    let v = tries.entry(ip_key(ip)).or_default();
     v.push(now);
     v.len() > 20
 }
@@ -133,7 +173,8 @@ struct SignUp {
     password: String,
 }
 
-async fn signup(State(app): State<Arc<App>>, ConnectInfo(ip): ConnectInfo<SocketAddr>, Json(b): Json<SignUp>) -> Res {
+async fn signup(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(b): Json<SignUp>) -> Res {
+    let ip = client_ip(peer, &headers);
     if too_many_tries(&app, ip) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
@@ -149,7 +190,7 @@ async fn signup(State(app): State<Arc<App>>, ConnectInfo(ip): ConnectInfo<Socket
     let hash = tokio::task::spawn_blocking(move || crate::hash_password(&password)).await.map_err(|e| bad(e.to_string()))?;
     // (0.6.0) open sign-up (<data>/open_signup): no invite needed, at most SIGNUPS_PER_DAY accounts an address a day
     let open = crate::safety::open_signup(&app.data);
-    let ipkey = ip.ip().to_string();
+    let ipkey = ip_key(ip);
     if open && b.invite.trim().is_empty() && !crate::safety::signup_allowed(&mut app.signups.lock().unwrap(), &ipkey) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many new accounts from here today: try again tomorrow.".into()));
     }
@@ -172,8 +213,8 @@ struct SignIn {
     password: String,
 }
 
-async fn signin(State(app): State<Arc<App>>, ConnectInfo(ip): ConnectInfo<SocketAddr>, Json(b): Json<SignIn>) -> Res {
-    if too_many_tries(&app, ip) {
+async fn signin(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(b): Json<SignIn>) -> Res {
+    if too_many_tries(&app, client_ip(peer, &headers)) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
     let found = app.db.lock().unwrap().user_by_name(b.name.trim());
@@ -539,13 +580,20 @@ async fn lobby_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
     Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string())], Body::from(bytes.as_ref().clone())).into_response())
 }
 
+// (0.7.3) Only the replays the caller may see (their own online games', and the ones they put in); admins see all.
+// Without a sign-in an empty list, not an error.
 async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
-    auth(&app, &headers)?;
+    if token_of(&headers).is_none() {
+        return Ok(Json(json!({ "replays": [] })));
+    }
+    let me = auth(&app, &headers)?;
     let limit = q.get("limit").and_then(|s| s.parse::<i64>().ok()).unwrap_or(50).clamp(1, 500);
     let s = |k: &str| clean(q.get(k).map(String::as_str).unwrap_or(""), 80);
     let days = q.get("days").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
     let min = q.get("min_minutes").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-    Ok(Json(json!({ "replays": app.db.lock().unwrap().search_replays(&s("q"), &s("player"), &s("map"), days, min, limit) })))
+    let db = app.db.lock().unwrap();
+    let viewer = if db.is_admin(me.id) { None } else { Some(me.id) };
+    Ok(Json(json!({ "replays": db.search_replays(viewer, &s("q"), &s("player"), &s("map"), days, min, limit) })))
 }
 
 async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
@@ -562,11 +610,13 @@ async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
     }
     let get = |k: &str, max: usize| clean(q.get(k).map(String::as_str).unwrap_or(""), max);
     let (mut title, mut map, mut players, mut game) = (get("title", 80), get("map", 80), get("players", 300), None);
+    let mut seated: Vec<i64> = Vec::new();
     // An online game's replay (?game=<its id>): from a player who was in it when it started; its name, map and
     // players are the lobby's own, and the vault keeps one replay for the game.
     if let Some(g) = q.get("game").filter(|g| !g.is_empty()) {
         let l = app.lobbies.lock().unwrap();
         if let Some(lobby) = l.map.values().find(|l| &l.game == g) {
+            seated = lobby.launch_members.iter().map(|m| m.id).collect();
             if !lobby.launch_members.iter().any(|m| m.id == user.id) {
                 return Err(ApiError(StatusCode::FORBIDDEN, "You weren't in that game when it started.".into()));
             }
@@ -580,6 +630,20 @@ async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
     }
     let sha = hex(&Sha256::digest(&body));
     let (id, new) = app.db.lock().unwrap().add_replay(user.id, &title, &map, &players, body.len() as i64, &sha, game.as_deref()).map_err(bad)?;
+    {
+        // (0.7.3) who may see it: the uploader (also of an exact copy already there), and an online game's players
+        let db = app.db.lock().unwrap();
+        if let Some(g) = &game {
+            let recorded = db.game_players(g);
+            if !recorded.is_empty() {
+                seated = recorded;
+            }
+        } else {
+            seated.clear();
+        }
+        seated.push(user.id);
+        db.share_replay(id, &seated);
+    }
     if new {
         // (its length, for the vault's search; the online game it was, for the match history)
         let beats = sc64_replay::header(&body).map(|h| sc64_replay::stream(&body, h.stream_offset).beats as i64).unwrap_or(0);
@@ -602,8 +666,15 @@ async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
 }
 
 async fn replay_file(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Response, ApiError> {
-    auth(&app, &headers)?;
-    let r = app.db.lock().unwrap().replay(id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "No such replay.".into()))?;
+    let me = auth(&app, &headers)?;
+    // (0.7.3) a replay the caller may not see is answered as one that isn't there
+    let r = {
+        let db = app.db.lock().unwrap();
+        if !(db.is_admin(me.id) || db.may_see_replay(id, me.id)) {
+            return Err(ApiError(StatusCode::NOT_FOUND, "No such replay.".into()));
+        }
+        db.replay(id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "No such replay.".into()))?
+    };
     let bytes = std::fs::read(app.data.join("replays").join(format!("{}.SCFAReplay", r.id)))
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "That replay's file is missing.".into()))?;
     Ok((
@@ -619,14 +690,60 @@ async fn updates(State(app): State<Arc<App>>) -> Res {
     Ok(Json(v))
 }
 
-async fn file(State(app): State<Arc<App>>, Path(name): Path<String>) -> Result<Response, ApiError> {
+async fn file(State(app): State<Arc<App>>, Path(name): Path<String>, method: axum::http::Method, headers: HeaderMap) -> Result<Response, ApiError> {
     if name.is_empty() || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) || name == "manifest.json" {
         return Err(ApiError(StatusCode::NOT_FOUND, "No such file.".into()));
     }
     let path = app.data.join("files").join(&name);
     let file = tokio::fs::File::open(&path).await.map_err(|_| ApiError(StatusCode::NOT_FOUND, "No such file.".into()))?;
     let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    // (0.7.3) counted: a GET from the file's start (downloads.rs); the count is the day's number, nothing about who
+    if method == axum::http::Method::GET && crate::downloads::counts(&headers) {
+        crate::downloads::count(&app.data, &name);
+    }
     // (sent in pieces, not read whole: a game build is tens of MB)
     let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024));
     Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_LENGTH, len.to_string())], body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xff(values: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append("x-forwarded-for", v.parse().unwrap());
+        }
+        h
+    }
+
+    // (0.7.3) X-Forwarded-For counts from 127.0.0.1 only (Caddy on the same machine), and only its last address
+    #[test]
+    fn the_proxy_address_rule() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let peer = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let caddy = peer("127.0.0.1:50000");
+        // from anywhere else the header is ignored: nobody names their own address
+        assert_eq!(client_ip(peer("198.51.100.7:4000"), &xff(&["203.0.113.9"])), ip("198.51.100.7"));
+        assert_eq!(client_ip(peer("10.0.0.5:4000"), &xff(&["127.0.0.1"])), ip("10.0.0.5"));
+        assert_eq!(forwarded_for(peer("198.51.100.7:4000"), &xff(&["203.0.113.9"])), None);
+        assert_eq!(client_ip(peer("[::1]:4000"), &xff(&["203.0.113.9"])), ip("::1"), "::1 isn't 127.0.0.1");
+        // from 127.0.0.1: the address the proxy added (the last), whatever a player put ahead of it
+        assert_eq!(client_ip(caddy, &xff(&["203.0.113.9"])), ip("203.0.113.9"));
+        assert_eq!(client_ip(caddy, &xff(&["1.1.1.1, 203.0.113.9"])), ip("203.0.113.9"));
+        assert_eq!(client_ip(caddy, &xff(&["1.1.1.1", "203.0.113.9"])), ip("203.0.113.9"));
+        assert_eq!(client_ip(peer("[::ffff:127.0.0.1]:50000"), &xff(&["203.0.113.9"])), ip("203.0.113.9"), "127.0.0.1 written as IPv6");
+        assert_eq!(client_ip(caddy, &xff(&["2001:db8:1:2:3:4:5:6"])), ip("2001:db8:1:2:3:4:5:6"));
+        // without a readable address: the connection's own
+        assert_eq!(client_ip(caddy, &HeaderMap::new()), ip("127.0.0.1"));
+        assert_eq!(client_ip(caddy, &xff(&["not an address"])), ip("127.0.0.1"));
+        assert_eq!(client_ip(caddy, &xff(&["203.0.113.9, "])), ip("127.0.0.1"));
+        assert_eq!(client_ip(peer("198.51.100.7:4000"), &HeaderMap::new()), ip("198.51.100.7"));
+        // the limits' keys: IPv4 as itself, IPv6 by its /64
+        assert_eq!(ip_key(ip("203.0.113.9")), "203.0.113.9");
+        assert_eq!(ip_key(ip("::ffff:203.0.113.9")), "203.0.113.9");
+        assert_eq!(ip_key(ip("2001:db8:1:2:3:4:5:6")), ip_key(ip("2001:db8:1:2:ffff::1")));
+        assert_eq!(ip_key(ip("2001:db8:1:2:3:4:5:6")), "2001:db8:1:2::/64");
+    }
 }

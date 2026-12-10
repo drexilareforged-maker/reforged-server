@@ -54,6 +54,11 @@ CREATE TABLE IF NOT EXISTS reports (
     created INTEGER NOT NULL,
     done INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS replay_access (
+    replay_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (replay_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS friends (
     user_id INTEGER NOT NULL,
     friend_id INTEGER NOT NULL,
@@ -422,7 +427,58 @@ impl Db {
                 "armies": armies_json(&self.game_armies(g.id)) })
     }
 
-    /// The newest online games, or a player's: each with its armies and how it ended.
+    /// (0.7.3) The online games a player may see (requested: "You should only be able to see the games
+    /// you've be actually a part of"): an admin sees every game (or `player`'s, when named); anyone else only games
+    /// they played in themself, and with `player` (another player) only the games both played in.
+    pub fn games_seen(&self, viewer: i64, admin: bool, player: Option<i64>, limit: i64) -> Vec<Value> {
+        if admin {
+            return self.games(player, limit);
+        }
+        match player {
+            Some(p) if p != viewer => {
+                let sql = format!(
+                    "SELECT {} FROM games WHERE id IN (SELECT game_id FROM game_armies WHERE user_id = ?1)
+                       AND id IN (SELECT game_id FROM game_armies WHERE user_id = ?2) ORDER BY id DESC LIMIT ?3",
+                    GAME_COLS
+                );
+                let mut st = self.conn.prepare(&sql).unwrap();
+                let rows: Vec<GameRow> = st.query_map(params![viewer, p, limit], game_row).unwrap().filter_map(Result::ok).collect();
+                rows.iter().map(|g| self.game_json(g)).collect()
+            }
+            _ => self.games(Some(viewer), limit),
+        }
+    }
+
+    /// (0.7.3) Whether `viewer` may see a replay of the vault: its uploader, a player it was shared with at upload (an
+    /// online game's seated accounts), or a player of the online game it is. Admins see every replay (the caller asks).
+    pub fn may_see_replay(&self, replay_id: i64, viewer: i64) -> bool {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM replays r WHERE r.id = ?1 AND (r.user_id = ?2
+                   OR EXISTS (SELECT 1 FROM replay_access a WHERE a.replay_id = r.id AND a.user_id = ?2)
+                   OR (r.game IS NOT NULL AND EXISTS (SELECT 1 FROM games g JOIN game_armies x ON x.game_id = g.id WHERE g.game = r.game AND x.user_id = ?2)))",
+                params![replay_id, viewer],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// (0.7.3) The players a replay is shared with besides its uploader (an online game's seated accounts)
+    pub fn share_replay(&self, replay_id: i64, users: &[i64]) {
+        for u in users {
+            let _ = self.conn.execute("INSERT OR IGNORE INTO replay_access (replay_id, user_id) VALUES (?1, ?2)", params![replay_id, u]);
+        }
+    }
+
+    /// The seated accounts of a recorded online game (by its key)
+    pub fn game_players(&self, game: &str) -> Vec<i64> {
+        let mut st = self.conn.prepare("SELECT x.user_id FROM game_armies x JOIN games g ON g.id = x.game_id WHERE g.game = ?1 AND x.user_id IS NOT NULL").unwrap();
+        st.query_map(params![game], |r| r.get::<_, i64>(0)).unwrap().filter_map(Result::ok).collect()
+    }
+
+    /// The newest online games, or a player's: each with its armies and how it ended (unfiltered: games_seen is
+    /// what a player is shown).
     pub fn games(&self, user_id: Option<i64>, limit: i64) -> Vec<Value> {
         let sql = match user_id {
             Some(_) => format!("SELECT {} FROM games WHERE id IN (SELECT game_id FROM game_armies WHERE user_id = ?1) ORDER BY id DESC LIMIT ?2", GAME_COLS),
@@ -447,7 +503,9 @@ impl Db {
 
     /// The vault searched: words in its title or players (`q`), a player, a map, played in the last `days`, at least
     /// `min_minutes` long. Newest first, with its game (rated, the result) when it was an online one of the launcher's.
-    pub fn search_replays(&self, q: &str, player: &str, map: &str, days: i64, min_minutes: f64, limit: i64) -> Vec<Value> {
+    /// (0.7.3) `viewer`: only the replays that player may see (may_see_replay); None (an admin) every replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_replays(&self, viewer: Option<i64>, q: &str, player: &str, map: &str, days: i64, min_minutes: f64, limit: i64) -> Vec<Value> {
         let like = |s: &str| format!("%{}%", like_escaped(s.trim()));
         let mut st = self
             .conn
@@ -459,12 +517,15 @@ impl Db {
                    AND (?3 = '%%' OR r.map LIKE ?3 ESCAPE '\\')
                    AND (?4 <= 0 OR r.created > ?5)
                    AND r.beats >= ?6
+                   AND (?8 = 0 OR r.user_id = ?8
+                        OR EXISTS (SELECT 1 FROM replay_access a WHERE a.replay_id = r.id AND a.user_id = ?8)
+                        OR (r.game IS NOT NULL AND EXISTS (SELECT 1 FROM games g2 JOIN game_armies x ON x.game_id = g2.id WHERE g2.game = r.game AND x.user_id = ?8)))
                  ORDER BY r.id DESC LIMIT ?7",
             )
             .unwrap();
         let since = now() - days * 86400;
         let min_beats = (min_minutes * 600.0) as i64;
-        st.query_map(params![like(q), like(player), like(map), days, since, min_beats, limit], |r| {
+        st.query_map(params![like(q), like(player), like(map), days, since, min_beats, limit, viewer.unwrap_or(0)], |r| {
             let beats: i64 = r.get(7)?;
             Ok(json!({ "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "map": r.get::<_, String>(2)?, "players": r.get::<_, String>(3)?,
                        "uploader": r.get::<_, String>(4)?, "size": r.get::<_, i64>(5)?, "created": r.get::<_, i64>(6)?, "beats": beats,
