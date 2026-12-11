@@ -261,7 +261,8 @@ fn the_proxied_routes_answer_the_same() {
     assert_eq!(a, b);
     let (a, b) = (get(&format!("{}/api/v1/status", s.base), None, None), get(&format!("{}/api/v1/status", s.base), proxy, None));
     assert_eq!((a.0, b.0), (200, 200));
-    assert_eq!((a.1["version"].as_str(), b.1["version"].as_str()), (Some("0.7.3"), Some("0.7.3")));
+    // ([0.7.4] the server's own version, not a pinned one: the 0.7.4 bump failed this check on its old "0.7.3")
+    assert_eq!((a.1["version"].as_str(), b.1["version"].as_str()), (Some(env!("CARGO_PKG_VERSION")), Some(env!("CARGO_PKG_VERSION"))));
     assert_eq!(b.1["game"], "ui-55");
     for xff in [None, proxy] {
         let mut r = ureq::get(&format!("{}/files/game-ui-55.zip", s.base));

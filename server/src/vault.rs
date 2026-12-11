@@ -46,28 +46,60 @@ pub fn an_original_map(folder: &str) -> bool {
 }
 
 /// The zip checked against its folder: every file inside `<folder>/`, no path that climbs out, a scenario file and a
-/// map file. Ok: the number of files.
+/// map file. Ok: the number of files. (0.7.4) The scenario file is found as the game and the launcher's map list find
+/// it (launcher catalog.rs): `<folder>_scenario.lua`, else `<name>_scenario.lua` for a community vault folder
+/// `name.vNNNN` (the folder versioned, its files not), else any `*_scenario.lua` straight inside the folder (a folder
+/// renamed by its player). Before, only `<folder>/<folder>_scenario.lua` passed, so no versioned map could be shared.
 pub fn check_map_zip(d: &[u8], folder: &str) -> Result<usize, String> {
     let names = zip_names(d)?;
     let lower = folder.to_ascii_lowercase();
     let prefix = format!("{}/", lower);
-    let mut scenario = false;
+    let mut scenarios: Vec<String> = Vec::new();
     let mut scmap = false;
     for n in &names {
         let l = n.replace('\\', "/").to_ascii_lowercase();
         if l.starts_with('/') || l.contains("../") || l.contains(':') || !l.starts_with(&prefix) {
             return Err(format!("The zip holds {}, which isn't inside the map's folder {}.", n, folder));
         }
-        scenario |= l == format!("{}{}_scenario.lua", prefix, lower);
+        if let Some(s) = top_scenario(&l[prefix.len()..]) {
+            scenarios.push(s.to_string());
+        }
         scmap |= l.ends_with(".scmap");
     }
-    if !scenario {
-        return Err(format!("The zip has no {}/{}_scenario.lua.", folder, folder));
+    if zip_scenario(&scenarios, &lower).is_none() {
+        return Err(format!("The zip has no scenario file (a _scenario.lua straight inside {}).", folder));
     }
     if !scmap {
         return Err("The zip has no .scmap file.".into());
     }
     Ok(names.len())
+}
+
+// A file name straight inside the map's folder (`below`: the path after "<folder>/", lower case) that is a scenario
+// file: "<something>_scenario.lua", not a macOS "._" copy
+fn top_scenario(below: &str) -> Option<&str> {
+    (!below.contains('/') && below.ends_with("_scenario.lua") && below.len() > "_scenario.lua".len() && !below.starts_with("._")).then_some(below)
+}
+
+/// (0.7.4) The scenario file the game would read of a map folder holding `scenarios` (names straight inside it, lower
+/// case): the launcher's rule (catalog.rs scenario_in), `<folder>_scenario.lua`, else `<name>_scenario.lua` for
+/// `name.vNNNN`, else the first of them in name order. None: the folder has no scenario file.
+pub fn zip_scenario(scenarios: &[String], folder_lower: &str) -> Option<String> {
+    let mut found: Vec<&String> = scenarios.iter().collect();
+    found.sort();
+    let named = |stem: &str| found.iter().find(|n| **n == &format!("{}_scenario.lua", stem)).map(|n| (*n).clone());
+    named(folder_lower).or_else(|| named(unversioned(folder_lower))).or_else(|| found.first().map(|n| (*n).clone()))
+}
+
+/// "name.v0012" -> "name" (the community vault's folder names); any other name as it is (launcher catalog.rs)
+pub fn unversioned(folder: &str) -> &str {
+    if let Some(i) = folder.rfind(".v") {
+        let digits = &folder[i + 2..];
+        if !digits.is_empty() && digits.len() <= 6 && digits.bytes().all(|b| b.is_ascii_digit()) && i > 0 {
+            return &folder[..i];
+        }
+    }
+    folder
 }
 
 #[cfg(test)]
@@ -111,6 +143,27 @@ mod tests {
         assert!(check_map_zip(&zip(&["Fields/Fields.scmap", "Other/x.lua", "Fields/Fields_scenario.lua"]), "Fields").is_err());
         assert!(check_map_zip(&zip(&["Fields/../../evil.lua", "Fields/Fields_scenario.lua", "Fields/Fields.scmap"]), "Fields").is_err());
         assert!(check_map_zip(&zip(&["Fields/Fields.scmap"]), "Fields").is_err(), "no scenario");
+        // (0.7.4) the community vault's folders: versioned, the files not
+        let versioned = zip(&["fields.v0003/", "fields.v0003/fields.scmap", "fields.v0003/fields_scenario.lua", "fields.v0003/fields_save.lua"]);
+        assert_eq!(check_map_zip(&versioned, "fields.v0003").unwrap(), 4);
+        assert_eq!(check_map_zip(&zip(&["Fields.V0012/Fields.scmap", "Fields.V0012/Fields_scenario.lua"]), "Fields.V0012").unwrap(), 2, "any case");
+        assert_eq!(check_map_zip(&zip(&["My Map/fields.scmap", "My Map/fields_scenario.lua"]), "My Map").unwrap(), 2, "renamed by its player");
+        assert!(check_map_zip(&zip(&["fields.v0003/fields.scmap", "fields.v0003/old/fields_scenario.lua"]), "fields.v0003").is_err(), "a scenario one folder down");
+        assert!(check_map_zip(&zip(&["fields.v0003/fields.scmap", "fields.v0003/_scenario.lua"]), "fields.v0003").is_err(), "no name");
+        assert!(check_map_zip(&zip(&["fields.v0003/fields.scmap", "fields.v0003/._fields_scenario.lua"]), "fields.v0003").is_err(), "a macOS copy");
+        assert!(check_map_zip(&zip(&["fields.v0003/fields_scenario.lua"]), "fields.v0003").is_err(), "no .scmap");
+        assert!(check_map_zip(&zip(&["fields.v0003/fields_scenario.lua", "fields.v0003/fields.scmap", "fields.v0004/x.lua"]), "fields.v0003").is_err(), "outside");
+        assert!(check_map_zip(&zip(&["fields.v0003/../fields_scenario.lua", "fields.v0003/fields.scmap"]), "fields.v0003").is_err(), "climbs");
+        assert!(check_map_zip(&zip(&["fields.v0003/c:fields_scenario.lua", "fields.v0003/fields.scmap"]), "fields.v0003").is_err(), "a drive");
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(zip_scenario(&s(&["b_scenario.lua", "fields_scenario.lua"]), "fields.v0003").as_deref(), Some("fields_scenario.lua"));
+        assert_eq!(zip_scenario(&s(&["b_scenario.lua", "fields.v0003_scenario.lua", "fields_scenario.lua"]), "fields.v0003").as_deref(), Some("fields.v0003_scenario.lua"));
+        assert_eq!(zip_scenario(&s(&["z_scenario.lua", "b_scenario.lua"]), "my map").as_deref(), Some("b_scenario.lua"));
+        assert_eq!(zip_scenario(&[], "fields"), None);
+        assert_eq!(unversioned("fields.v0003"), "fields");
+        assert_eq!(unversioned("fields.v"), "fields.v");
+        assert_eq!(unversioned(".v0003"), ".v0003");
+        assert_eq!(unversioned("a.v1234567"), "a.v1234567");
         assert!(zip_names(b"not a zip at all, not one bit").is_err());
         assert!(an_original_map("SCMP_009") && an_original_map("x1mp_012") && !an_original_map("Fields of Isis"));
         assert!(valid_folder("Fields of Isis") && !valid_folder("../x") && !valid_folder("a/b"));
