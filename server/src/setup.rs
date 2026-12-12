@@ -4,7 +4,7 @@
 //   map, its start positions (one slot each), the game options, the sim mods, and each slot: a player (a member of
 //   the lobby), an AI, open or closed, with its faction (0 random, 1-4), team (0 free for all, 1-4) and colour (1-20,
 //   the original game's ten and Reforged's ten, as the launcher lists them; 10 from server 0.3.1, 19 before 2026-12-01,
-//   FAF's). Members without a slot watch: the observers.
+//   a longer list). Members without a slot watch: the observers.
 // Changes come by field, not as a whole setup, so that two at once (the host picks a map while a player picks a
 // faction) don't undo each other. The host's: the map, options, mods, the slots' kinds and AIs, any slot's team, two
 // slots swapped. A player's own: an open start, observer, their faction, team and colour. `rev` counts the changes:

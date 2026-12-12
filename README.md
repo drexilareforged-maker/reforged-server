@@ -20,7 +20,7 @@ One program, `sc64-server`: accounts by invite code, lobbies (open, or locked wi
 - Logged into as root with the key `%USERPROFILE%\.ssh\sc64_vps` only: password logins over SSH are off (`/etc/ssh/sshd_config.d/00-sc64-keys-only.conf`). Vultr's web console still takes the root password.
 - Day to day from your PC: `tools\server.ps1` (`-Status`, `-Invite 5`, `-Invites`, `-Users`, `-Ban NAME`, `-Upload`, `-Backup`).
 - A new server program: build it (step 1 below), then `tools\server.ps1 -Backup` and `-Program`: the upload is checked by its SHA-256 on the server, the one before kept as `/usr/local/bin/sc64-server.previous` (`-ProgramBack` puts it back). Restarting closes the lobbies open then. First done 2026-11-30 (0.1.0 → 0.2.0, the launcher's lobby).
-- Set up with `setup.sh` (beside this file): upload the Linux program, `sc64-server.service`, `setup.sh` and `files/` (from `publish/`) into `/root/sc64-upload/`, then `sh /root/sc64-upload/setup.sh`. It does steps 1–4 below in one go.
+- Set up with `setup.sh` (beside this file): upload the Linux program, `sc64-server.service`, `setup.sh` and `files/` (from `publish/`) into `/root/sc64-upload/`, then `sh /root/sc64-upload/setup.sh`. It does steps 1–5 below in one go.
 
 ## Set it up (Ubuntu 24.04 or newer, as root)
 
@@ -66,6 +66,8 @@ One program, `sc64-server`: accounts by invite code, lobbies (open, or locked wi
    ```
 
    If the hosting company has its own firewall page, open the same two ports there.
+
+5. (0.7.5) The limits: `sh setup.sh limits` (setup.sh does them too). The server's open files go to 65536 (a drop-in, `/etc/systemd/system/sc64-server.service.d/limits.conf`; from its next restart), and the firewall turns away more than 64 connections at once from one address to port 16500 (a line marked `sc64-api-cap` in `/etc/ufw/before.rules`). The server holds its own connections to the same limits whatever the firewall does (`src/guard.rs`: TLS handshake 10 s, first request 15 s, 60 s without a byte, 64 at once per address, this machine's own address not counted; `serve --per-address N` changes the 64).
 
 ## Point the launcher at it
 

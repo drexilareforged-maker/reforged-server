@@ -4,7 +4,7 @@
 // the events after the last one they saw (a long poll that also tells the server they are still there).
 // Two kinds of lobby (task E, 2026-11-30):
 //   mode 1, the game's own lobby (launchers 0.3.x): the server only connects the players; slots, options and chat
-//     are in FAF's lobby screen inside the game.
+//     are in the lobby screen inside the game.
 //   mode 2, the launcher's lobby: the server holds the setup (setup.rs), each member's Ready and game build, and the
 //     chat. The host's Launch starts every member's game with it; a game that finds a problem before the battle
 //     cancels the start, and everyone is back in the lobby.

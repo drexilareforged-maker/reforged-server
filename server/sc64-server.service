@@ -16,6 +16,8 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/sc64
 PrivateTmp=true
+# (0.7.5) Its open files (65536) are set by the drop-in setup.sh writes beside this file:
+# /etc/systemd/system/sc64-server.service.d/limits.conf
 
 [Install]
 WantedBy=multi-user.target

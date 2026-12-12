@@ -41,10 +41,24 @@ pub async fn run(socket: Arc<UdpSocket>, lobbies: Arc<Mutex<Lobbies>>, stats: Ar
     let mut last_prune = Instant::now();
     // per address: (window start, pings in it)
     let mut pings: HashMap<std::net::IpAddr, (Instant, u32)> = HashMap::new();
+    // (0.7.5) a receive that fails for the machine's sake (out of memory or buffers) is said once a minute and waited
+    // out a little, never a busy loop (src/guard.rs)
+    let (mut failed, mut pause) = (crate::guard::Throttle::new(crate::guard::SAY_EVERY), crate::guard::Pause::default());
     loop {
         let (n, from) = match socket.recv_from(&mut buf).await {
-            Ok(x) => x,
-            Err(_) => continue,  // (Windows reports an ICMP "port unreachable" from an earlier send as an error here)
+            Ok(x) => {
+                pause.reset();
+                x
+            }
+            // (Windows reports an ICMP "port unreachable" from an earlier send as an error here: go on at once)
+            Err(e) if crate::guard::passing(&e) => continue,
+            Err(e) => {
+                if let Some(n) = failed.note(Instant::now()) {
+                    eprintln!("sc64-server: the relay couldn't receive ({}), {} time(s) since this was last said; still relaying", e, n);
+                }
+                tokio::time::sleep(pause.next()).await;
+                continue;
+            }
         };
         let pkt = &buf[..n];
         if n == 11 && &pkt[..2] == MAGIC && pkt[2] == PING {
@@ -77,21 +91,22 @@ pub async fn run(socket: Arc<UdpSocket>, lobbies: Arc<Mutex<Lobbies>>, stats: Ar
             rates.retain(|_, r| now.duration_since(r.0) < Duration::from_secs(5));
             last_prune = now;
         }
-        let rate = rates.entry(ticket).or_insert((now, 0));
-        if now.duration_since(rate.0) >= Duration::from_secs(1) {
-            *rate = (now, 0);
-        }
-        rate.1 += n;
-        if rate.1 > MAX_RATE {
-            stats.lock().unwrap().dropped += 1;
-            continue;
-        }
         let target = {
             let mut l = lobbies.lock().unwrap();
             let Some(&(lobby_id, user_id)) = l.tickets.get(&ticket) else {
                 stats.lock().unwrap().dropped += 1;
                 continue;
             };
+            // (0.7.5: counted only for a ticket the server gave out, so made-up tickets never grow the table)
+            let rate = rates.entry(ticket).or_insert((now, 0));
+            if now.duration_since(rate.0) >= Duration::from_secs(1) {
+                *rate = (now, 0);
+            }
+            rate.1 += n;
+            if rate.1 > MAX_RATE {
+                stats.lock().unwrap().dropped += 1;
+                continue;
+            }
             let Some(lobby) = l.map.get_mut(&lobby_id) else { continue };
             if let Some(me) = lobby.members.iter_mut().find(|m| m.user.id == user_id) {
                 me.relay_addr = Some(from);

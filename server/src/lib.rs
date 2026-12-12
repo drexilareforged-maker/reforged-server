@@ -6,6 +6,7 @@ pub mod chat;
 pub mod db;
 pub mod downloads;
 pub mod games;
+pub mod guard;
 pub mod live;
 pub mod lobby;
 pub mod more;
@@ -93,10 +94,17 @@ pub struct Running {
     pub http: SocketAddr,
     pub relay: SocketAddr,
     pub fingerprint: String,
+    /// (0.7.5) The API's open connections by address (src/guard.rs)
+    pub connections: Arc<guard::Connections>,
 }
 
 /// Starts the server on the current Tokio runtime and returns where it listens; it runs until the runtime ends.
 pub async fn start(cfg: Config) -> Result<Running, String> {
+    start_with(cfg, guard::Limits::default()).await
+}
+
+/// The same, with the API's connections held to `limits` (src/guard.rs: handshake, first request, idle, per address)
+pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, String> {
     let db = db::Db::open(&cfg.data)?;
     let relay_socket = Arc::new(tokio::net::UdpSocket::bind(cfg.relay).await.map_err(|e| format!("the relay's port {}: {}", cfg.relay, e))?);
     let relay_addr = relay_socket.local_addr().map_err(|e| e.to_string())?;
@@ -163,25 +171,21 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
         });
     }
     let router = api::router(app);
-    let service = router.into_make_service_with_connect_info::<SocketAddr>();
     let listener = std::net::TcpListener::bind(cfg.http).map_err(|e| format!("the API's port {}: {}", cfg.http, e))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let http_addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let fingerprint = if cfg.plain {
-        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, service).await;
-        });
-        String::new()
+    let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+    // (0.7.5) every connection through src/guard.rs, plain or TLS: time limits, a limit per address, failed accepts
+    // waited out
+    let connections = Arc::new(guard::Connections::default());
+    let (tls, fingerprint) = if cfg.plain {
+        (None, String::new())
     } else {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (cert, key, fingerprint) = tls_identity(&cfg.data)?;
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert, key).await.map_err(|e| format!("the certificate: {}", e))?;
-        let server = axum_server::from_tcp_rustls(listener, tls);
-        tokio::spawn(async move {
-            let _ = server.serve(service).await;
-        });
-        fingerprint
+        (Some(tls), fingerprint)
     };
-    Ok(Running { http: http_addr, relay: relay_addr, fingerprint })
+    tokio::spawn(guard::serve(listener, router, tls, limits, connections.clone()));
+    Ok(Running { http: http_addr, relay: relay_addr, fingerprint, connections })
 }

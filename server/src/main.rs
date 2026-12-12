@@ -1,5 +1,6 @@
 // sc64-server: the SupCom 64 server, and its admin commands.
 //   sc64-server serve   [--data <dir>] [--http 0.0.0.0:16500] [--relay 0.0.0.0:16501] [--plain] [--live-delay SECONDS]
+//                       [--per-address N]   (0.7.5) the API's connections at once from one address (64 unless said)
 //   sc64-server invite  [count] [--note <text>] [--data <dir>]     new invite codes, one account each
 //   sc64-server invites [--data <dir>]                              the codes, and who used them
 //   sc64-server users   [--data <dir>]
@@ -25,7 +26,7 @@ use std::path::PathBuf;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sc64-server serve [--data DIR] [--http ADDR] [--relay ADDR] [--plain] [--live-delay SECONDS]\n       \
+        "usage: sc64-server serve [--data DIR] [--http ADDR] [--relay ADDR] [--plain] [--live-delay SECONDS] [--per-address N]\n       \
          sc64-server invite [COUNT] [--note TEXT] | invites | users | ban NAME [--days N] [--reason T] | unban NAME   [--data DIR]\n       \
          sc64-server mute NAME [--hours N] | unmute NAME | admin NAME on|off | reports [--all] | report-done ID   [--data DIR]\n       \
          sc64-server maps [--all] | approve-map ID | reject-map ID [--note T] | notice TEXT [--minutes N] | notice --clear | games   [--data DIR]\n       \
@@ -87,9 +88,12 @@ fn main() {
             let parse = |name: &str, d: &str| opt(name).unwrap_or_else(|| d.into()).parse().unwrap_or_else(|_| usage());
             let live_delay = opt("--live-delay").map(|s| std::time::Duration::from_secs(s.parse().unwrap_or_else(|_| usage())));
             let cfg = sc64_server::Config { data: data.clone(), http: parse("--http", "0.0.0.0:16500"), relay: parse("--relay", "0.0.0.0:16501"), plain: has("--plain"), live_delay };
+            // (0.7.5) the API's connections: time limits and at most this many at once from one address (src/guard.rs)
+            let per_address = opt("--per-address").map(|s| s.parse::<usize>().ok().filter(|n| *n > 0).unwrap_or_else(|| usage())).unwrap_or(sc64_server::guard::PER_ADDRESS);
+            let limits = sc64_server::guard::Limits { per_address, ..Default::default() };
             let rt = tokio::runtime::Runtime::new().expect("a Tokio runtime");
             rt.block_on(async {
-                match sc64_server::start(cfg).await {
+                match sc64_server::start_with(cfg, limits).await {
                     Ok(r) => {
                         println!("sc64-server: the API on {} ({}), the relay on UDP {}, data in {}", r.http, if r.fingerprint.is_empty() { "plain HTTP" } else { "HTTPS" }, r.relay, data.display());
                         if !r.fingerprint.is_empty() {

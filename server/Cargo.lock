@@ -1081,13 +1081,15 @@ dependencies = [
 
 [[package]]
 name = "sc64-server"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "argon2",
  "axum",
  "axum-server",
  "ed25519-dalek",
  "flate2",
+ "hyper",
+ "hyper-util",
  "rand",
  "rcgen",
  "rusqlite",
@@ -1098,6 +1100,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "tower-service",
  "ureq",
 ]
 
