@@ -15,7 +15,15 @@
 //   POST /api/v1/chat/rooms/{id}/read {to}            read up to a line (the unread counts)
 //   POST /api/v1/chat/block {name, block}             a player blocked: their lines are hidden from this one, and they
 //                                                      can't bring this one into a chat
-// Kept: the Reforged chat's newest 1,000 lines; a private chat's lines for 90 days (prune, every six hours). A muted
+// Two public rooms (server 0.7.6, 2026-12-12, players' report PR-14: everyone wrote in one room, mostly Russian):
+//   room 0  "Русский" (lang ru): the old Reforged chat, with all its history, so a launcher 0.19.0 and older, which knows
+//                       only room 0, is in this one
+//   room -1 "English"  (lang en): new
+// A launcher that asks `GET /api/v1/chat?v=2` is told of both (each with its `lang`); the waited-for lines of the English
+// room come only to one that says `en=1` in /events, and room 0's stop for one that says `ru=0` (a launcher's own choice
+// of rooms, kept on its side; with neither said, as an old launcher's calls, just room 0). Saying, history, mutes, blocks,
+// the word filter and the pace limit work the same in both.
+// Kept: each public room's newest 1,000 lines; a private chat's lines for 90 days (prune, every six hours). A muted
 // player (an admin's mute) can't say anything until it ends; at most 5 lines in 10 seconds and 20 in a minute.
 use crate::api::{auth, bad, clean, ApiError, Res};
 use crate::db::now;
@@ -33,6 +41,15 @@ use std::time::{Duration, Instant};
 
 pub const GLOBAL: i64 = 0;
 pub const GLOBAL_NAME: &str = "Reforged chat";
+/// (server 0.7.6) the English room's number; the old room, 0, is the Russian one
+pub const ENGLISH: i64 = -1;
+pub const RU_NAME: &str = "Русский";
+pub const EN_NAME: &str = "English";
+
+/// One of the public rooms (open to every signed-in player, never left)
+pub fn is_public(room: i64) -> bool {
+    room == GLOBAL || room == ENGLISH
+}
 pub const GLOBAL_KEEP: i64 = 1000;
 pub const PRIVATE_DAYS: i64 = 90;
 pub const LINE_MAX: usize = 500;
@@ -108,19 +125,20 @@ pub fn seq(conn: &Connection) -> i64 {
 }
 
 /// The lines after `after` in the rooms `me` is in, but those of players they've blocked
-fn lines_since(conn: &Connection, me: i64, after: i64) -> Vec<Value> {
+fn lines_since(conn: &Connection, me: i64, after: i64, ru: bool, en: bool) -> Vec<Value> {
+    // (the public rooms this launcher asked for: room 0 unless it said ru=0, the English room only when it said en=1)
     let sql = format!(
         "SELECT {} FROM chat_messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.id > ?1
-           AND (m.room_id = 0 OR EXISTS (SELECT 1 FROM chat_members c WHERE c.room_id = m.room_id AND c.user_id = ?2 AND m.id > c.from_id))
+           AND ((m.room_id = 0 AND ?4) OR (m.room_id = -1 AND ?5) OR (m.room_id > 0 AND EXISTS (SELECT 1 FROM chat_members c WHERE c.room_id = m.room_id AND c.user_id = ?2 AND m.id > c.from_id)))
            AND m.user_id NOT IN (SELECT blocked_id FROM chat_blocks WHERE user_id = ?2) ORDER BY m.id LIMIT ?3",
         LINE_COLS
     );
     let mut st = conn.prepare(&sql).unwrap();
-    st.query_map(params![after, me, BATCH], line_of).map(|i| i.filter_map(Result::ok).collect()).unwrap_or_default()
+    st.query_map(params![after, me, BATCH, ru, en], line_of).map(|i| i.filter_map(Result::ok).collect()).unwrap_or_default()
 }
 
 fn is_member(conn: &Connection, room: i64, user: i64) -> bool {
-    room == GLOBAL || conn.query_row("SELECT 1 FROM chat_members WHERE room_id = ?1 AND user_id = ?2", params![room, user], |_| Ok(())).optional().ok().flatten().is_some()
+    is_public(room) || conn.query_row("SELECT 1 FROM chat_members WHERE room_id = ?1 AND user_id = ?2", params![room, user], |_| Ok(())).optional().ok().flatten().is_some()
 }
 
 fn members(conn: &Connection, room: i64) -> Vec<(i64, String)> {
@@ -166,10 +184,13 @@ fn add_line(app: &App, room: i64, user: i64, text: &str) -> Value {
 
 /// The lines of old let go: the Reforged chat keeps its newest GLOBAL_KEEP, private chats PRIVATE_DAYS of theirs
 pub fn prune(conn: &Connection) -> usize {
-    let a = conn
-        .execute("DELETE FROM chat_messages WHERE room_id = 0 AND id <= (SELECT id FROM chat_messages WHERE room_id = 0 ORDER BY id DESC LIMIT 1 OFFSET ?1)", params![GLOBAL_KEEP])
-        .unwrap_or(0);
-    let b = conn.execute("DELETE FROM chat_messages WHERE room_id <> 0 AND at < ?1", params![now() - PRIVATE_DAYS * 86_400]).unwrap_or(0);
+    let mut a = 0;
+    for room in [GLOBAL, ENGLISH] {
+        a += conn
+            .execute("DELETE FROM chat_messages WHERE room_id = ?2 AND id <= (SELECT id FROM chat_messages WHERE room_id = ?2 ORDER BY id DESC LIMIT 1 OFFSET ?1)", params![GLOBAL_KEEP, room])
+            .unwrap_or(0);
+    }
+    let b = conn.execute("DELETE FROM chat_messages WHERE room_id > 0 AND at < ?1", params![now() - PRIVATE_DAYS * 86_400]).unwrap_or(0);
     let _ = conn.execute("DELETE FROM chat_rooms WHERE id NOT IN (SELECT room_id FROM chat_members)", []);
     a + b
 }
@@ -229,8 +250,10 @@ impl crate::db::Db {
 
 // --- the calls ---
 
-async fn overview(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+async fn overview(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
     let user = auth(&app, &headers)?;
+    // (a launcher that says v=2 is told of both public rooms; an older one's call gets room 0 as before)
+    let two = q.get("v").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1) >= 2;
     let online = online_now(&app);
     let db = app.db.lock().unwrap();
     let c = &db.conn;
@@ -243,7 +266,11 @@ async fn overview(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
     let mut mine: Vec<(i64, String, i64, i64, i64)> =
         st.query_map(params![user.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|i| i.filter_map(Result::ok).collect()).unwrap_or_default();
     mine.sort_by(|a, b| b.4.cmp(&a.4));  // (the chat with the newest line first)
-    let mut rooms = vec![json!({ "id": GLOBAL, "kind": "global", "name": GLOBAL_NAME })];
+    let mut rooms = if two {
+        vec![json!({ "id": GLOBAL, "kind": "global", "lang": "ru", "name": RU_NAME }), json!({ "id": ENGLISH, "kind": "global", "lang": "en", "name": EN_NAME })]
+    } else {
+        vec![json!({ "id": GLOBAL, "kind": "global", "name": GLOBAL_NAME })]
+    };
     for (id, name, read_to, last, _) in mine {
         let unread = count(
             c,
@@ -276,6 +303,9 @@ async fn events(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query
         return Ok(Json(json!({ "seq": seq(&app.db.lock().unwrap().conn), "lines": [] })));
     };
     let wait = q.get("wait").and_then(|s| s.parse::<u64>().ok()).unwrap_or(25).min(25);
+    // (the public rooms asked for: Русский unless `ru=0`, English only with `en=1`; an old launcher says neither)
+    let flag = |k: &str, d: bool| q.get(k).map_or(d, |v| v == "1" || v == "true");
+    let (ru, en) = (flag("ru", true), flag("en", false));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
     loop {
         // (watched before the lines are read: a line said in between wakes this)
@@ -283,7 +313,7 @@ async fn events(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query
         let (lines, seq) = {
             let db = app.db.lock().unwrap();
             let seq = seq(&db.conn);
-            (if after >= 0 && after < seq { lines_since(&db.conn, user.id, after) } else { Vec::new() }, seq)
+            (if after >= 0 && after < seq { lines_since(&db.conn, user.id, after, ru, en) } else { Vec::new() }, seq)
         };
         // (a launcher past the server's newest, as after a restore from a backup, starts again from now)
         if after < 0 || after > seq {
@@ -307,7 +337,7 @@ async fn history(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path
         return Err(not_in());
     }
     // (a private chat's lines from when this player came into it: the newest line then, any chat's, is where it starts)
-    let from: i64 = if id == GLOBAL { 0 } else { count(c, "SELECT from_id FROM chat_members WHERE room_id = ?1 AND user_id = ?2", params![id, user.id]) };
+    let from: i64 = if is_public(id) { 0 } else { count(c, "SELECT from_id FROM chat_members WHERE room_id = ?1 AND user_id = ?2", params![id, user.id]) };
     let sql = format!(
         "SELECT {} FROM chat_messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.room_id = ?1 AND m.id < ?2 AND m.id > ?3
            AND m.user_id NOT IN (SELECT blocked_id FROM chat_blocks WHERE user_id = ?4) ORDER BY m.id DESC LIMIT ?5",
@@ -408,7 +438,7 @@ struct Invite {
 
 async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>, Json(b): Json<Invite>) -> Res {
     let user = auth(&app, &headers)?;
-    if id == GLOBAL {
+    if is_public(id) {
         return Err(bad("Everyone is in the Reforged chat already."));
     }
     muted(&app, user.id)?;
@@ -440,7 +470,7 @@ async fn invite(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<
 
 async fn leave(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Res {
     let user = auth(&app, &headers)?;
-    if id == GLOBAL {
+    if is_public(id) {
         return Err(bad("The Reforged chat is everyone's: it can't be left."));
     }
     let left = {

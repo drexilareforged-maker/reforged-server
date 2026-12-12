@@ -18,7 +18,7 @@
 //   POST /api/v1/lobbies/{id}/chat    {text}
 //   POST /api/v1/lobbies/{id}/launch  {rev}             (the host) every member's launcher starts its game
 //   POST /api/v1/lobbies/{id}/cancel  {why}             a member's game can't start the battle: back to the lobby
-//   POST /api/v1/lobbies/{id}/kick    {user}            (the host)
+//   POST /api/v1/lobbies/{id}/kick    {user, reason?}   (the host; U1: the reason told to the one sent away)
 //   A saved online game resumed (task F): POST /api/v1/lobbies with {mode: 2, resume: {name, sha256, bytes, map, seats,
 //   ...}}; then
 //   POST /api/v1/lobbies/{id}/save    the save's bytes  (the host) its SHA-256 must be the resume's
@@ -85,6 +85,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/lobbies/{id}/me", post(member_change))
         .route("/api/v1/lobbies/{id}/chat", post(chat))
         .route("/api/v1/lobbies/{id}/launch", post(launch))
+        .route("/api/v1/lobbies/{id}/draw", post(draw))
         .route("/api/v1/lobbies/{id}/cancel", post(cancel))
         .route("/api/v1/lobbies/{id}/kick", post(kick))
         .route("/api/v1/lobbies/{id}/save", get(lobby_save).post(lobby_save_upload))
@@ -471,6 +472,14 @@ async fn launch(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<
     Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
 }
 
+// (U3, 2026-12-11) The host's draw of the starts or the map, just before its Launch (lobby.rs draw): { rev, ...the draw }
+async fn draw(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(op): Json<Value>) -> Res {
+    let user = auth(&app, &headers)?;
+    let rev = op.get("rev").and_then(Value::as_u64).ok_or_else(|| bad("Which setup?"))?;
+    app.lobbies.lock().unwrap().draw(id, user.id, rev, &op).map_err(bad)?;
+    Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
+}
+
 #[derive(Deserialize)]
 struct Cancel {
     #[serde(default)]
@@ -486,11 +495,15 @@ async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<
 #[derive(Deserialize)]
 struct Kick {
     user: i64,
+    /// (U1, 2026-12-11) the host's reason, told to the member sent away (none from a launcher before it)
+    #[serde(default)]
+    reason: String,
 }
 
 async fn kick(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Kick>) -> Res {
     let user = auth(&app, &headers)?;
-    app.lobbies.lock().unwrap().kick(id, user.id, b.user).map_err(bad)?;
+    let reason = crate::words::words(&app.data).mask(&b.reason);  // (the cuss filter, as on the chat)
+    app.lobbies.lock().unwrap().kick(id, user.id, b.user, &reason).map_err(bad)?;
     Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
 }
 
@@ -527,7 +540,14 @@ async fn events(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<
                 return Ok(Json(json!({ "events": [{ "seq": after + 1, "kind": "closed", "user": null }], "lobby": null, "closed": true })));
             };
             if lobby.member(user.id).is_none() && !lobby.closed {
-                return Err(ApiError(StatusCode::FORBIDDEN, "You aren't in that lobby.".into()));
+                // (U1, 2026-12-11) one the host sent away is told so, with the host's reason; the words a launcher
+                // before it looks for ("aren't in that lobby") stay first
+                let why = match l.kicked_from(id, user.id) {
+                    Some(r) if r.is_empty() => "You aren't in that lobby: the host removed you.".to_string(),
+                    Some(r) => format!("You aren't in that lobby: the host removed you. Their reason: {}", r),
+                    None => "You aren't in that lobby.".to_string(),
+                };
+                return Err(ApiError(StatusCode::FORBIDDEN, why));
             }
             let new: Vec<_> = lobby.events.iter().filter(|e| e.seq > after).cloned().collect();
             if !new.is_empty() || tokio::time::Instant::now() >= deadline {

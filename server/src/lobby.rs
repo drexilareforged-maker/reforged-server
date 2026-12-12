@@ -24,6 +24,9 @@ pub const CODE_LEN: usize = 6;
 pub const MODE_GAME: u32 = 1;
 pub const MODE_LAUNCHER: u32 = 2;
 const CHAT_LEN: usize = 300;
+/// (U1) A kick's reason at most, and how long a member sent away is told why when their launcher asks
+pub const KICK_REASON_LEN: usize = 120;
+const KICK_KEPT: Duration = Duration::from_secs(300);
 
 pub struct Member {
     pub user: User,
@@ -90,6 +93,12 @@ pub struct Lobby {
     pub queue: bool,
     /// (server 0.5.0) The map and mods its members lack, as the host's launcher sent them: (kind, name) -> the zip
     pub files: HashMap<(String, String), std::sync::Arc<Vec<u8>>>,
+}
+
+/// (U1, 2026-12-11) The lobby option "Observers" (key LobbyObservers, the launcher's data.js; a lobby's own, never in the
+/// game's options): "none" lets nobody watch the battle, anything else (the default) lets them.
+pub fn observers_allowed(s: &Setup) -> bool {
+    s.options.get("LobbyObservers").and_then(Value::as_str) != Some("none")
 }
 
 impl Lobby {
@@ -230,6 +239,10 @@ impl Lobby {
             if m.user.id != self.host && !self.version.is_empty() && m.version != self.version {
                 out.push(format!("{} has game version {}, the host {}: both need the same.", m.user.name, if m.version.is_empty() { "unknown" } else { &m.version }, self.version));
             }
+            // (U1, 2026-12-11) the host's "Observers: not allowed": nobody may watch, the host neither
+            if !observers_allowed(s) && s.observers.contains(&m.user.id) {
+                out.push(format!("{} is watching, and this game allows no observers.", m.user.name));
+            }
         }
         out
     }
@@ -245,6 +258,9 @@ pub struct Lobbies {
     pub map: HashMap<u64, Lobby>,
     /// relay ticket -> (lobby, member)
     pub tickets: HashMap<[u8; 16], (u64, i64)>,
+    /// (U1, 2026-12-11) (lobby, member) the host sent away lately -> the host's reason (maybe none) and when: the next
+    /// time that member's launcher asks for the lobby's events it is told why (api.rs events). Kept 5 minutes.
+    pub kicked: HashMap<(u64, i64), (String, Instant)>,
 }
 
 pub struct NewLobby {
@@ -379,6 +395,7 @@ impl Lobbies {
             return Err("That lobby has closed.".into());
         }
         self.leave_any(user.id);
+        self.kicked.remove(&(id, user.id));
         let ticket = self.new_ticket(id, user.id);
         let l = self.map.get_mut(&id).unwrap();
         l.members.push(Member::new(user.clone(), ticket, version.to_string()));
@@ -518,6 +535,27 @@ impl Lobbies {
         Ok(())
     }
 
+    /// (U3, 2026-12-11) The host's draw, the first half of a Launch whose starts (the spawn value) or map (LobbyRandomMap)
+    /// are drawn: the host's launcher draws them from the setup it saw (`rev`) and sends them (setup.rs draw); the host
+    /// then launches with the setup they make. Only the host, only when nothing else stops the launch, and members stay
+    /// Ready: they agreed to the draw with the option. Told to the members as "drawn".
+    pub fn draw(&mut self, id: u64, user_id: i64, rev: u64, op: &Value) -> Result<(), String> {
+        let l = self.open_setup(id, user_id)?;
+        if l.host != user_id {
+            return Err("Only the host draws the starts.".into());
+        }
+        if l.setup.as_ref().unwrap().rev != rev {
+            return Err("The setup changed just now: look at it again, then launch.".into());
+        }
+        let problems = l.launch_problems();
+        if !problems.is_empty() {
+            return Err(problems.join(" "));
+        }
+        l.setup.as_mut().unwrap().draw(op)?;
+        l.push("drawn", None);
+        Ok(())
+    }
+
     /// A start that can't go on (a member's game found a problem, as another version or a missing map): everyone is
     /// back in the lobby, un-Ready, told why.
     pub fn cancel(&mut self, id: u64, user_id: i64, why: &str) -> Result<(), String> {
@@ -533,8 +571,9 @@ impl Lobbies {
         Ok(())
     }
 
-    /// The host sends a member away.
-    pub fn kick(&mut self, id: u64, host_id: i64, user_id: i64) -> Result<(), String> {
+    /// The host sends a member away, with a reason or none (U1, 2026-12-11: told to that member alone, api.rs events;
+    /// 120 characters at most, the cuss filter's already).
+    pub fn kick(&mut self, id: u64, host_id: i64, user_id: i64, reason: &str) -> Result<(), String> {
         let l = self.map.get(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
         if l.host != host_id {
             return Err("Only the host does that.".into());
@@ -545,8 +584,15 @@ impl Lobbies {
         if l.starting || l.in_game {
             return Err("The game is starting: wait for it.".into());
         }
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(KICK_REASON_LEN).collect::<String>().trim().to_string();
+        self.kicked.insert((id, user_id), (reason, Instant::now()));
         self.leave_saying(id, user_id, "kicked");
         Ok(())
+    }
+
+    /// (U1) Whether `user_id` was sent away from lobby `id` lately, and the host's reason (empty: none given).
+    pub fn kicked_from(&self, id: u64, user_id: i64) -> Option<String> {
+        self.kicked.get(&(id, user_id)).map(|(r, _)| r.clone())
     }
 
     fn leave_any(&mut self, user_id: i64) {
@@ -602,6 +648,7 @@ impl Lobbies {
         for (id, user) in gone {
             self.leave(id, user);
         }
+        self.kicked.retain(|_, (_, at)| now.duration_since(*at) < KICK_KEPT);
         // (a closed lobby is kept a minute, so that its players' launchers hear it closed)
         self.map.retain(|_, l| l.closed_at.map_or(true, |t| now.duration_since(t) < Duration::from_secs(60)));
     }

@@ -187,3 +187,109 @@ fn chat_end_to_end() {
     let db = sc64_server::db::Db::open(&s.data).unwrap();
     assert_eq!(db.chat_prune(), 0);
 }
+
+// Server 0.7.6 (players' report PR-14): two public rooms, English (room -1) and Русский (room 0, the old one with its
+// history), the old calls of launcher 0.19.0 landing in room 0, and everything else working the same in both.
+#[test]
+fn chat_two_rooms() {
+    let s = start("chat2");
+    let codes = sc64_server::db::Db::open(&s.data).unwrap().make_invites(5, "test");
+    let api = |p: &str| format!("{}{}", s.base, p);
+    let signup = |i: usize, name: &str| call("POST", &api("/api/v1/signup"), None, Some(json!({"invite": codes[i], "name": name, "password": format!("{}-secret", name)})));
+    let token = |r: (u16, Value)| r.1["token"].as_str().unwrap_or_else(|| panic!("no token: {}", r.1)).to_string();
+    let (ann, ben, cy, dee) = (token(signup(0, "Ann")), token(signup(1, "Ben")), token(signup(2, "Cyd")), token(signup(3, "Dee")));
+    let say = |who: &str, room: i64, text: &str| call("POST", &api(&format!("/api/v1/chat/rooms/{}/messages", room)), Some(who), Some(json!({"text": text})));
+    let ev = |who: &str, q: &str, after: i64| call("GET", &api(&format!("/api/v1/chat/events?after={}&wait=0{}", after, q)), Some(who), None).1;
+
+    // --- the old call: room 0 only, as launcher 0.19.0 knows it ---
+    let (st, o) = call("GET", &api("/api/v1/chat"), Some(&ben), None);
+    assert_eq!(st, 200, "{}", o);
+    let rooms: Vec<&Value> = o["rooms"].as_array().unwrap().iter().filter(|r| r["kind"] == "global").collect();
+    assert_eq!(rooms.len(), 1, "{}", o);
+    assert_eq!((rooms[0]["id"].as_i64(), rooms[0]["name"].as_str()), (Some(0), Some("Reforged chat")));
+    // --- the new call: both, each with its language ---
+    let (_, o2) = call("GET", &api("/api/v1/chat?v=2"), Some(&ben), None);
+    let g: Vec<(i64, String, String)> = o2["rooms"].as_array().unwrap().iter().filter(|r| r["kind"] == "global")
+        .map(|r| (r["id"].as_i64().unwrap(), r["lang"].as_str().unwrap().to_string(), r["name"].as_str().unwrap().to_string())).collect();
+    assert_eq!(g, vec![(0, "ru".to_string(), "Русский".to_string()), (-1, "en".to_string(), "English".to_string())]);
+    let s0 = o2["seq"].as_i64().unwrap();
+
+    // --- each room has its own lines, and the old room keeps the old history ---
+    // (an old launcher says in room 0; a new one picks)
+    assert_eq!(say(&ann, 0, "privet vsem").0, 200);
+    let (st, r) = say(&ann, -1, "hello, what the fuck");
+    assert_eq!(st, 200, "{}", r);
+    assert_eq!((r["line"]["text"].as_str(), r["line"]["room"].as_i64()), (Some("hello, what the ****"), Some(-1)), "the filter works in English too");
+    let (_, h0) = call("GET", &api("/api/v1/chat/rooms/0/messages"), Some(&dee), None);
+    let (_, h1) = call("GET", &api("/api/v1/chat/rooms/-1/messages"), Some(&dee), None);
+    assert_eq!(texts(&h0), vec!["privet vsem"]);
+    assert_eq!(texts(&h1), vec!["hello, what the ****"]);
+
+    // --- the waited-for lines: an old launcher (no flags) gets room 0 only; en=1 adds English; ru=0 drops Русский ---
+    assert_eq!(texts(&ev(&ben, "", s0)), vec!["privet vsem"], "old launcher: only the old room");
+    assert_eq!(texts(&ev(&ben, "&ru=1&en=1", s0)), vec!["privet vsem", "hello, what the ****"]);
+    assert_eq!(texts(&ev(&ben, "&ru=0&en=1", s0)), vec!["hello, what the ****"]);
+    assert!(texts(&ev(&ben, "&ru=0&en=0", s0)).is_empty());
+    // --- a long poll for English wakes when an English line is said ---
+    let seq = ev(&ben, "&ru=0&en=1", s0)["seq"].as_i64().unwrap();
+    let url = api(&format!("/api/v1/chat/events?after={}&wait=20&ru=0&en=1", seq));
+    let b2 = ben.clone();
+    let waiting = std::thread::spawn(move || {
+        let t = Instant::now();
+        (call("GET", &url, Some(&b2), None).1, t.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    say(&cy, -1, "gg");
+    let (e, took) = waiting.join().unwrap();
+    assert_eq!(texts(&e), vec!["gg"], "{}", e);
+    assert!(took < Duration::from_secs(5), "woke after {:?}", took);
+
+    // --- the same rules in both rooms: blocks, mutes, the pace limit, no leaving, no inviting ---
+    call("POST", &api("/api/v1/chat/block"), Some(&ben), Some(json!({"name": "Ann"})));
+    let before = ev(&ben, "&ru=1&en=1", 0)["seq"].as_i64().unwrap();
+    say(&ann, -1, "can you see me");
+    say(&ann, 0, "a ty menya vidish");
+    assert!(texts(&ev(&ben, "&ru=1&en=1", before)).is_empty(), "blocked in both rooms");
+    assert_eq!(texts(&ev(&cy, "&ru=1&en=1", before)), vec!["can you see me", "a ty menya vidish"]);
+    let (_, h1) = call("GET", &api("/api/v1/chat/rooms/-1/messages"), Some(&ben), None);
+    assert!(!texts(&h1).iter().any(|t| t.contains("see me") || t.contains("hello")), "{}", h1);
+    call("POST", &api("/api/v1/chat/block"), Some(&ben), Some(json!({"name": "Ann", "block": false})));
+    assert_eq!(call("POST", &api("/api/v1/chat/rooms/-1/leave"), Some(&cy), None).0, 400);
+    assert_eq!(call("POST", &api("/api/v1/chat/rooms/-1/invite"), Some(&cy), Some(json!({"name": "Dee"}))).0, 400);
+    assert!(sc64_server::db::Db::open(&s.data).unwrap().mute("Dee", 2));
+    for room in [0, -1] {
+        let (st, r) = say(&dee, room, "hi");
+        assert_eq!(st, 403, "{}", r);
+        assert!(r["error"].as_str().unwrap().contains("muted"), "{}", r);
+    }
+    // (the limit counts both rooms together: 5 lines in 10 seconds)
+    for i in 0..5 {
+        assert_eq!(say(&ben, if i % 2 == 0 { 0 } else { -1 }, &format!("line {}", i)).0, 200, "line {}", i);
+    }
+    assert_eq!(say(&ben, -1, "one too many").0, 429);
+    // --- a private chat still works and is told to its members whichever rooms they chose ---
+    let (_, r) = call("POST", &api("/api/v1/chat/rooms"), Some(&cy), Some(json!({"names": ["Ann"]})));
+    let pr = r["room"].as_i64().unwrap();
+    assert!(pr > 0);
+    let sq = ev(&ann, "&ru=0&en=0", 0)["seq"].as_i64().unwrap();
+    say(&cy, pr, "just us");
+    assert_eq!(texts(&ev(&ann, "&ru=0&en=0", sq)), vec!["just us"]);
+    let (_, o) = call("GET", &api("/api/v1/chat?v=2"), Some(&ann), None);
+    assert_eq!(o["rooms"].as_array().unwrap().len(), 3, "two public rooms and the private chat");
+
+    // --- each public room keeps its newest 1,000 lines on its own ---
+    let c = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();
+    for room in [0, -1] {
+        for i in 0..1010 {
+            c.execute("INSERT INTO chat_messages (room_id, user_id, text, at) VALUES (?1, 1, ?2, 1)", rusqlite::params![room, format!("old {}", i)]).unwrap();
+        }
+    }
+    drop(c);
+    let db = sc64_server::db::Db::open(&s.data).unwrap();
+    assert!(db.chat_prune() > 0);
+    let c = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();
+    for room in [0, -1] {
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM chat_messages WHERE room_id = ?1", rusqlite::params![room], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1000, "room {} keeps the newest 1,000", room);
+    }
+}

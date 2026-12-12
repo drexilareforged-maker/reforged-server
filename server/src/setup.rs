@@ -7,10 +7,17 @@
 //   a longer list). Members without a slot watch: the observers.
 // Changes come by field, not as a whole setup, so that two at once (the host picks a map while a player picks a
 // faction) don't undo each other. The host's: the map, options, mods, the slots' kinds and AIs, any slot's team, two
-// slots swapped. A player's own: an open start, observer, their faction, team and colour. `rev` counts the changes:
+// slots swapped (U1, 2026-12-11: the armies placed anew in one change, every open start closed or every closed one
+// opened; the server says only the host may: lobby.rs host_change). A player's own: an open start, observer, their faction, team and colour. `rev` counts the changes:
 // the host's Launch names the one it saw, so that a change at the same moment isn't launched unseen.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
+
+/// (U3, 2026-12-11) The spawn values (the game option TeamSpawn, the launcher's data.js) whose starts the host's launcher
+/// draws when it launches (Setup::draw); "fixed", the default, and any other value keep the starts as the lobby set them.
+pub const DRAWN_SPAWNS: [&str; 8] =
+    ["autobalance", "random", "balanced", "balanced_flex", "random_reveal", "balanced_reveal", "balanced_mirror_reveal", "balanced_flex_reveal"];
 
 pub const MAX_SPOTS: usize = 16;
 pub const COLORS: u32 = 20;
@@ -95,6 +102,23 @@ fn option_value(v: &Value) -> Result<Value, String> {
         Value::Number(_) | Value::Bool(_) => Ok(v.clone()),
         _ => Err("A game option's value is a short text, a number or true/false.".into()),
     }
+}
+
+// (U4, 2026-12-11) The Unit Manager's list, RestrictedCategories: preset names, unit ids and upgrade names joined by
+// commas ("T4,GUNSHIPST3,uel0201"), each 1 to 40 letters, digits or underscores, at most MAX_RESTRICTIONS of them (the
+// per-unit grid can name a few hundred units). The game itself takes only the names it knows.
+pub const MAX_RESTRICTIONS: usize = 400;
+
+fn restriction_list(v: &Value) -> Result<(), String> {
+    let s = v.as_str().ok_or("The unit restrictions are a list of names.")?;
+    let names: Vec<&str> = s.split(',').filter(|n| !n.is_empty()).collect();
+    if names.len() > MAX_RESTRICTIONS || s.len() > MAX_RESTRICTIONS * 41 {
+        return Err("Too many unit restrictions.".into());
+    }
+    if names.iter().any(|n| n.len() > 40 || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+        return Err("No such unit restriction.".into());
+    }
+    Ok(())
 }
 
 fn mods_list(v: &Value) -> Result<Vec<Value>, String> {
@@ -320,7 +344,9 @@ impl Setup {
             if !valid_key(k) {
                 return Err("No such game option.".into());
             }
-            if !v.is_null() {
+            if k == "RestrictedCategories" && !v.is_null() {
+                restriction_list(v)?;  // (U4, above: longer than other options' texts, and only names)
+            } else if !v.is_null() {
                 option_value(v)?;
             }
             // (2026-12-10) An online game never has cheats: the launcher's Cheats option is the Skirmish page's alone
@@ -352,6 +378,117 @@ impl Setup {
         Ok(spot - 1)
     }
 
+    // The slots as an "arrange" list places them ([[spot, from, team], ...]: each `spot` gets what was in start `from`, on
+    // `team`; the `from`s are the `spot`s in another order), checked whole first. Nothing is changed here.
+    fn arranged(&self, list: &Value) -> Result<Vec<Slot>, String> {
+        let list = list.as_array().filter(|l| !l.is_empty() && l.len() <= self.slots.len()).ok_or("Arrange which starts?")?;
+        let mut moves = Vec::with_capacity(list.len());
+        for x in list {
+            let x = x.as_array().filter(|x| x.len() == 3).ok_or("Each start is [start, from, team].")?;
+            moves.push((self.slot_index(&x[0])?, self.slot_index(&x[1])?, num(&x[2], "team", TEAMS)?));
+        }
+        let mut to: Vec<usize> = moves.iter().map(|m| m.0).collect();
+        let mut from: Vec<usize> = moves.iter().map(|m| m.1).collect();
+        to.sort_unstable();
+        from.sort_unstable();
+        if to.windows(2).any(|w| w[0] == w[1]) || to != from {
+            return Err("Each start once, and the armies only among them.".into());
+        }
+        let mut slots = self.slots.clone();
+        for (t, f, team) in moves {
+            slots[t] = Slot { spot: self.slots[t].spot, team, ..self.slots[f].clone() };
+        }
+        Ok(slots)
+    }
+
+    /// (U3) The spawn value (TeamSpawn) whose starts are drawn when the host launches, or None (Fixed, the default).
+    pub fn spawn_drawn(&self) -> Option<&str> {
+        self.options.get("TeamSpawn").and_then(Value::as_str).filter(|v| DRAWN_SPAWNS.contains(v))
+    }
+
+    /// (U3) Whether the map is drawn when the host launches (the lobby's own option LobbyRandomMap, never the game's).
+    pub fn map_drawn(&self) -> bool {
+        self.options.get("LobbyRandomMap").and_then(Value::as_str).map_or(false, |v| v != "off")
+    }
+
+    /// (U3, 2026-12-11) The host's draw at launch (lobby.rs draw): the armies placed in the starts the spawn value drew, and
+    /// with LobbyRandomMap the map drawn too, in one change. `op`:
+    ///   { "arrange": [[spot, from, team], ...] }   as the host's "arrange" (every start once, the armies only among them)
+    ///   { "map": folder, "spots": n, "place": [[spot, from, team], ...] }   another map: each army (every one of them,
+    ///       once: `from` is its start now) to start `spot` of the new map's n; the other starts open
+    /// What the spawn value allows: Random keeps every army's team (only the starts change); Autobalance and the Balanced
+    /// values make two teams, 1 and 2, of equal size (one apart with an odd number). The map only with LobbyRandomMap.
+    /// Checked whole first: either all of it is done, or nothing.
+    pub fn draw(&mut self, op: &Value) -> Result<(), String> {
+        if self.is_resume() {
+            return Err("A resumed game keeps its save's starts.".into());
+        }
+        let spawn = self.spawn_drawn().map(str::to_string);
+        let (map, slots) = if let Some(map) = op.get("map") {
+            if !self.map_drawn() {
+                return Err("This game's map isn't drawn at launch.".into());
+            }
+            let map = map.as_str().filter(|m| valid_map(m)).ok_or("Pick a map.")?.to_string();
+            let spots = op.get("spots").and_then(Value::as_u64).ok_or("How many starts has that map?")? as usize;
+            if !(2..=MAX_SPOTS).contains(&spots) || spots < self.armies() {
+                return Err("That map has too few starts for the armies.".into());
+            }
+            let list = op.get("place").and_then(Value::as_array).ok_or("Place the armies.")?;
+            let armies: Vec<usize> = (0..self.slots.len()).filter(|&i| matches!(self.slots[i].kind, Kind::Player | Kind::Ai)).collect();
+            if list.len() != armies.len() {
+                return Err("Every army once.".into());
+            }
+            let mut slots: Vec<Slot> = (1..=spots as u32).map(Slot::open).collect();
+            let mut used_to = vec![false; spots];
+            let mut used_from = vec![false; self.slots.len()];
+            for x in list {
+                let x = x.as_array().filter(|x| x.len() == 3).ok_or("Each start is [start, from, team].")?;
+                let t = x[0].as_u64().filter(|t| *t >= 1 && *t as usize <= spots).ok_or("The map has no such start.")? as usize - 1;
+                let f = self.slot_index(&x[1])?;
+                let team = num(&x[2], "team", TEAMS)?;
+                if used_to[t] || used_from[f] || !armies.contains(&f) {
+                    return Err("Every army once, one to a start.".into());
+                }
+                used_to[t] = true;
+                used_from[f] = true;
+                slots[t] = Slot { spot: t as u32 + 1, team, ..self.slots[f].clone() };
+            }
+            (Some(map), slots)
+        } else if let Some(list) = op.get("arrange") {
+            if spawn.is_none() {
+                return Err("This game's starts aren't drawn at launch.".into());
+            }
+            (None, self.arranged(list)?)
+        } else {
+            return Err("That isn't a draw the lobby knows.".into());
+        };
+        // what the spawn value allows of the armies' teams: each one's own (Random, Fixed), or two equal ones (the balanced)
+        let teams_now: HashMap<(Option<i64>, String, u32), u32> = self.slots.iter().filter(|x| matches!(x.kind, Kind::Player | Kind::Ai))
+            .map(|x| ((x.user, x.ai.clone(), x.color), x.team)).collect();
+        let armies: Vec<&Slot> = slots.iter().filter(|x| matches!(x.kind, Kind::Player | Kind::Ai)).collect();
+        match spawn.as_deref() {
+            Some(v) if v == "autobalance" || v.starts_with("balanced") => {
+                let one = armies.iter().filter(|x| x.team == 1).count();
+                let two = armies.iter().filter(|x| x.team == 2).count();
+                if one + two != armies.len() || one.abs_diff(two) > 1 {
+                    return Err("A balanced draw makes two teams of equal size.".into());
+                }
+            }
+            _ => {
+                if armies.iter().any(|x| teams_now.get(&(x.user, x.ai.clone(), x.color)) != Some(&x.team)) {
+                    return Err("This draw keeps every army's team.".into());
+                }
+            }
+        }
+        if let Some(map) = map {
+            self.map = map;
+        }
+        self.slots = slots;
+        self.unique_colors();
+        self.rev += 1;
+        Ok(())
+    }
+
     /// The host's change, one of:
     ///   { "map": folder, "spots": n }                          another map (its starts: players beyond them watch)
     ///   { "options": { key: value | null } }                    game options set (null: back to the default)
@@ -360,6 +497,10 @@ impl Setup {
     ///       a start set: its kind (a player there goes to the observers), an AI's kind, faction and colour, any
     ///       start's team
     ///   { "swap": [a, b] }                                      two starts' armies swapped
+    ///   { "arrange": [[spot, from, team], ...] }                (U1) the armies placed anew in one change: each `spot`
+    ///       gets what was in start `from`, on `team`; the `from`s are the `spot`s in another order (the launcher's
+    ///       balance by rating, a move to another start)
+    ///   { "starts": "close" | "open" }                          (U1) every open start closed, or every closed one opened
     pub fn host_change(&mut self, op: &Value) -> Result<(), String> {
         if self.is_resume() {
             return Err("A resumed game keeps its save's map, options and armies: only who sits where changes.".into());
@@ -393,6 +534,18 @@ impl Setup {
                 let (sa, sb) = (self.slots[a].clone(), self.slots[b].clone());
                 self.slots[a] = Slot { spot: sa.spot, ..sb };
                 self.slots[b] = Slot { spot: sb.spot, ..sa };
+            }
+        } else if let Some(list) = op.get("arrange") {
+            // (all of it checked first: either every start is placed anew, or none)
+            self.slots = self.arranged(list)?;
+        } else if let Some(what) = op.get("starts") {
+            let (from, to) = match what.as_str().unwrap_or("") {
+                "close" => (Kind::Open, Kind::Closed),
+                "open" => (Kind::Closed, Kind::Open),
+                _ => return Err("Close the open starts, or open the closed ones.".into()),
+            };
+            for s in self.slots.iter_mut().filter(|s| s.kind == from) {
+                s.kind = to;
             }
         } else if let Some(spot) = op.get("slot") {
             let i = self.slot_index(spot)?;
@@ -656,5 +809,100 @@ mod tests {
         assert_eq!(s.slots.len(), 6);
         assert!(s.host_change(&json!({ "slot": 2, "kind": "player" })).is_err());
         assert!(s.host_change(&json!({ "nothing": 1 })).is_err());
+    }
+
+    // (U1, 2026-12-11) the armies placed anew in one change; every open start closed, or every closed one opened
+    #[test]
+    fn arranged_and_starts_closed() {
+        let mut s = Setup::new("SCMP_009", 6, 7, 1, Some(&skirmish()));
+        s.add_member(8, 2);
+        s.add_member(9, 3);
+        // starts 1 (the host), 2 (an AI), 3 (8), 4 (9), 5 and 6 open
+        let who = |s: &Setup| s.slots.iter().map(|x| (x.kind, x.user, x.team)).collect::<Vec<_>>();
+        let colour_of = |s: &Setup, u: i64| s.slots[s.slot_of(u).unwrap()].color;
+        let c8 = colour_of(&s, 8);
+        let rev = s.rev;
+        assert!(s.host_change(&json!({ "arrange": [[1, 1, 1], [2, 3, 2], [3, 2, 1], [4, 4, 2]] })).is_ok());
+        assert!(s.rev > rev);
+        assert_eq!(who(&s)[..4], [(Kind::Player, Some(7), 1), (Kind::Player, Some(8), 2), (Kind::Ai, None, 1), (Kind::Player, Some(9), 2)]);
+        assert_eq!((s.slots[1].spot, s.slots[2].spot, colour_of(&s, 8)), (2, 3, c8), "the starts keep their numbers, the armies their colours");
+        assert_eq!((s.slots[2].ai.as_str(), s.slots[1].faction), ("reforged", 2));
+        // a move to an open start: a cycle of two
+        assert!(s.host_change(&json!({ "arrange": [[5, 4, 2], [4, 5, 0]] })).is_ok());
+        assert_eq!((s.slots[4].user, s.slots[3].kind), (Some(9), Kind::Open));
+        let before = who(&s);
+        for bad in [json!({ "arrange": [[1, 2, 1], [2, 2, 1]] }), json!({ "arrange": [[1, 2, 1]] }), json!({ "arrange": [[1, 1, 9]] }),
+                    json!({ "arrange": [[7, 1, 1], [1, 7, 1]] }), json!({ "arrange": [] }), json!({ "arrange": [[1, 1]] }), json!({ "arrange": "x" })] {
+            assert!(s.host_change(&bad).is_err(), "{}", bad);
+            assert_eq!(who(&s), before, "a refused change changes nothing: {}", bad);
+        }
+        assert!(s.host_change(&json!({ "starts": "close" })).is_ok());
+        assert!(s.slots.iter().all(|x| x.kind != Kind::Open));
+        assert_eq!(s.slots.iter().filter(|x| x.kind == Kind::Closed).count(), 2);
+        assert!(s.host_change(&json!({ "starts": "open" })).is_ok());
+        assert_eq!((s.slots[3].kind, s.slots[5].kind), (Kind::Open, Kind::Open));
+        assert!(s.host_change(&json!({ "starts": "shut" })).is_err());
+        // a resumed game's armies are the save's
+        let resume = json!({ "map": "SCMP_009", "seats": [{ "spot": 1, "kind": "player", "user": 7, "name": "A" }, { "spot": 2, "kind": "ai", "ai": "rush" }] });
+        let mut r = Setup::resumed(7, &resume).unwrap();
+        assert!(r.host_change(&json!({ "arrange": [[1, 2, 1], [2, 1, 2]] })).is_err());
+        assert!(r.host_change(&json!({ "starts": "close" })).is_err());
+    }
+
+    // (U3, 2026-12-11) the host's draw at launch: only with a drawn spawn value or map, and only what that value allows
+    #[test]
+    fn drawn_at_launch() {
+        let mut s = Setup::new("SCMP_009", 6, 7, 1, Some(&skirmish()));
+        s.add_member(8, 2);
+        s.add_member(9, 3);
+        // starts 1 (the host, team 1), 2 (an AI, team 2), 3 (8), 4 (9), 5 and 6 open
+        let who = |s: &Setup| s.slots.iter().map(|x| (x.kind, x.user, x.team)).collect::<Vec<_>>();
+        let before = who(&s);
+        let shuffle = json!({ "arrange": [[1, 4, 0], [4, 1, 1], [5, 2, 2], [2, 5, 0]] });
+        // Fixed (the default): nothing is drawn
+        assert!(s.draw(&shuffle).is_err());
+        assert_eq!(who(&s), before);
+        // Random: the starts change, every army's team stays its own
+        s.options.insert("TeamSpawn".into(), json!("random"));
+        let rev = s.rev;
+        assert!(s.draw(&shuffle).is_ok());
+        assert!(s.rev > rev);
+        assert_eq!((s.slots[0].user, s.slots[3].user, s.slots[4].kind, s.slots[4].team, s.slots[1].kind), (Some(9), Some(7), Kind::Ai, 2, Kind::Open));
+        let before = who(&s);
+        assert!(s.draw(&json!({ "arrange": [[1, 4, 2], [4, 1, 1]] })).is_err(), "Random keeps the teams");
+        assert_eq!(who(&s), before);
+        // Balanced: two teams of equal size, 1 and 2
+        s.options.insert("TeamSpawn".into(), json!("balanced_reveal"));
+        assert!(s.draw(&json!({ "arrange": [[1, 1, 1], [3, 3, 1], [4, 4, 2], [5, 5, 2]] })).is_ok());
+        assert_eq!(s.slots.iter().filter(|x| x.team == 1 && matches!(x.kind, Kind::Player | Kind::Ai)).count(), 2);
+        let before = who(&s);
+        for bad in [json!({ "arrange": [[1, 1, 1], [3, 3, 1], [4, 4, 1], [5, 5, 2]] }), json!({ "arrange": [[1, 1, 3], [3, 3, 3], [4, 4, 2], [5, 5, 2]] }),
+                    json!({ "arrange": [[1, 3, 1], [3, 3, 1]] }), json!({ "map": "SCMP_001", "spots": 4, "place": [] }), json!({ "nothing": 1 })] {
+            assert!(s.draw(&bad).is_err(), "{}", bad);
+            assert_eq!(who(&s), before, "a refused draw changes nothing: {}", bad);
+        }
+        // the map drawn too (LobbyRandomMap): every army once, to the new map's starts; the rest open
+        s.options.insert("LobbyRandomMap".into(), json!("official"));
+        let armies: Vec<u32> = s.slots.iter().filter(|x| matches!(x.kind, Kind::Player | Kind::Ai)).map(|x| x.spot).collect();
+        assert_eq!(armies.len(), 4);
+        let place = |to: [u32; 4], teams: [u32; 4]| json!({ "map": "SCMP_003", "spots": 4, "place": (0..4).map(|k| json!([to[k], armies[k], teams[k]])).collect::<Vec<_>>() });
+        assert!(s.draw(&json!({ "map": "SCMP_003", "spots": 3, "place": [] })).is_err(), "too few starts");
+        assert!(s.draw(&place([1, 1, 2, 3], [1, 1, 2, 2])).is_err(), "one army to a start");
+        assert!(s.draw(&place([1, 2, 3, 4], [1, 1, 1, 2])).is_err(), "balanced: equal teams");
+        assert!(s.draw(&place([4, 3, 2, 1], [1, 2, 1, 2])).is_ok());
+        assert_eq!((s.map.as_str(), s.slots.len()), ("SCMP_003", 4));
+        assert!(s.slots.iter().all(|x| matches!(x.kind, Kind::Player | Kind::Ai)));
+        assert!(s.slot_of(7).is_some() && s.slot_of(8).is_some() && s.slot_of(9).is_some());
+        // a fixed game with a drawn map keeps the teams; no map drawn: a map is refused
+        s.options.insert("TeamSpawn".into(), json!("fixed"));
+        let teams: Vec<u32> = s.slots.iter().map(|x| x.team).collect();
+        let armies: Vec<u32> = s.slots.iter().map(|x| x.spot).collect();
+        let keep = json!({ "map": "SCMP_009", "spots": 6, "place": (0..4).map(|k| json!([armies[k], armies[k], teams[k]])).collect::<Vec<_>>() });
+        assert!(s.draw(&json!({ "map": "SCMP_009", "spots": 6, "place": (0..4).map(|k| json!([armies[k], armies[k], 3])).collect::<Vec<_>>() })).is_err());
+        assert!(s.draw(&keep).is_ok());
+        assert_eq!((s.slots.len(), s.slots[4].kind), (6, Kind::Open));
+        s.options.insert("LobbyRandomMap".into(), json!("off"));
+        assert!(s.draw(&keep).is_err());
+        assert!(s.draw(&shuffle).is_err(), "Fixed and no map drawn: nothing to draw");
     }
 }

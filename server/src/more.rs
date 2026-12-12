@@ -167,6 +167,8 @@ pub fn notice_json(app: &App) -> Value {
 // --- the lobby's players' ratings (api.rs's answers carry them) ---
 
 /// Each member of a lobby's detail given their rating (and the lobby list's host theirs).
+/// (U1, 2026-12-11: and its mean and uncertainty, rounded, as a player's profile shows them: the host's launcher
+/// balances two teams by both)
 pub fn rate_lobby(app: &App, v: &mut Value) {
     if v.is_null() {
         return;
@@ -178,6 +180,8 @@ pub fn rate_lobby(app: &App, v: &mut Value) {
                 let (r, rated) = db.rating(id);
                 m["rating"] = json!(r.shown());
                 m["rated"] = json!(rated);
+                m["mu"] = json!(r.mu.round());
+                m["sigma"] = json!(r.sigma.round());
             }
         }
     }
