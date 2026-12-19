@@ -3,6 +3,7 @@
 // the notice before maintenance, the status page), with records.rs, games.rs, ratings.rs, live.rs and vault.rs.
 pub mod api;
 pub mod chat;
+pub mod community;
 pub mod db;
 pub mod downloads;
 pub mod games;

@@ -256,9 +256,10 @@ fn ratings_history_live_vault_moderation() {
     assert_eq!(call("GET", &api("/api/v1/players/Dave"), Some(&carol), None).1["recent"].as_array().unwrap().len(), 1, "an admin sees his games");
 
     // --- the map vault: waits for an admin; the original game's maps refused ---
+    std::fs::write(s.data.join("vault_uploads_open"), "").unwrap();   // (0.7.7: players' uploads are a switch, off by default)
     let map = zip(&[("Test Fields/", b""), ("Test Fields/Test Fields.scmap", b"map bytes"), ("Test Fields/Test Fields_scenario.lua", b"ScenarioInfo = {}")]);
     let up = |token: &str, folder: &str, permission: &str, note: &str, body: &[u8]| {
-        call_bytes("POST", &api(&format!("/api/v1/maps?folder={}&name=Test%20Fields&author=Alice&players=2&size=5x5&permission={}&note={}", folder.replace(' ', "%20"), permission, note)), token, body)
+        call_bytes("POST", &api(&format!("/api/v1/maps?folder={}&name=Test%20Fields&author=Alice&players=2&size=5x5&permission={}&note={}&terms=1&rights=1", folder.replace(' ', "%20"), permission, note)), token, body)
     };
     assert_eq!(up(&alice, "SCMP_009", "author", "", &map).0, 400, "an original map");
     assert_eq!(up(&alice, "Test Fields", "allowed", "", &map).0, 400, "leave given, but not said where");

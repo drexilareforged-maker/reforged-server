@@ -507,11 +507,26 @@ async fn lobby_file_upload(State(app): State<Arc<App>>, headers: HeaderMap, Path
             };
             match vault {
                 Some(z) => body = z,
-                None => return Err(bad("Only maps from the map vault are passed on in a lobby: upload this one to the vault first, and an admin looks at it.")),
+                None => {
+                    // (0.7.7) one a report took out of the vault says so
+                    if crate::safety::vault_taken_out(&app.db.lock().unwrap().conn, "map", &key.1, None) {
+                        return Err(bad("That map was taken out of the vault after a report, so a lobby can't pass it on."));
+                    }
+                    return Err(bad("Only maps from the map vault are passed on in a lobby: upload this one to the vault first, and an admin looks at it."));
+                }
             }
         } else {
             let hash = crate::safety::content_hash(&body).map_err(bad)?;
-            if !crate::safety::mod_approved(&app.data, &hash) {
+            // (0.7.7) a mod passes on when an admin approved it (approved_mods.txt) or the vault holds it approved; never
+            // one the vault took out after a report, whatever the list says
+            let (vault_ok, taken_out) = {
+                let db = app.db.lock().unwrap();
+                (crate::safety::vault_mod_approved(&db.conn, &hash), crate::safety::vault_taken_out(&db.conn, "mod", &key.1, Some(&hash)))
+            };
+            if taken_out {
+                return Err(bad("That mod was taken out of the vault after a report, so a lobby can't pass it on."));
+            }
+            if !vault_ok && !crate::safety::mod_approved(&app.data, &hash) {
                 crate::safety::keep_mod_request(&app.data, &hash, &key.1, &body);
                 println!("sc64-server: {} asked to pass on the mod {} (content {}), not approved: kept for an admin", user.name, key.1, &hash[..12]);
                 return Err(bad("That mod isn't approved for passing on yet: an admin has been asked to look at it."));

@@ -95,7 +95,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/replays/{id}/file", get(replay_file))
         .route("/api/v1/updates", get(updates))
         .route("/files/{name}", get(file));
-    crate::downloads::routes(crate::problems::routes(crate::chat::routes(crate::social::routes(crate::more::routes(r)))))
+    crate::community::routes(crate::downloads::routes(crate::problems::routes(crate::chat::routes(crate::social::routes(crate::more::routes(r))))))
         .layer(DefaultBodyLimit::max(MAX_REPLAY + 4096))
         .with_state(app)
 }

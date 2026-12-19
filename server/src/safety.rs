@@ -34,6 +34,12 @@ pub fn open_signup(data: &Path) -> bool {
     data.join("open_signup").is_file()
 }
 
+/// (0.7.7) Whether players may upload maps and mods to the vault (<data>/vault_uploads_open: `sc64-server vault-uploads on`).
+/// Off, only admins add items (with the original's author, licence and a link to its source); the lists and downloads work as ever.
+pub fn vault_uploads_open(data: &Path) -> bool {
+    data.join("vault_uploads_open").is_file()
+}
+
 pub fn shared_files_open(data: &Path) -> bool {
     data.join("shared_files_open").is_file()
 }
@@ -74,8 +80,8 @@ pub fn signup_made(made: &mut HashMap<String, Vec<Instant>>, ip: &str) {
     made.entry(ip.to_string()).or_default().push(Instant::now());
 }
 
-/// A zip's content hash: SHA-256 over each file's name and unpacked bytes, sorted by name (folders left out)
-pub fn content_hash(d: &[u8]) -> Result<String, String> {
+/// (0.7.7) A zip's files unpacked: (name with / separators, bytes), folders left out, in the zip's order; the sizes capped
+pub fn unpack_zip(d: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     if d.len() < 22 || &d[..4] != b"PK\x03\x04" {
         return Err("That isn't a zip file.".into());
     }
@@ -130,15 +136,26 @@ pub fn content_hash(d: &[u8]) -> Result<String, String> {
         };
         files.push((name, bytes));
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+/// A zip's content hash: SHA-256 over each file's name and unpacked bytes, sorted by name (folders left out)
+pub fn content_hash(d: &[u8]) -> Result<String, String> {
+    Ok(hash_files(&unpack_zip(d)?))
+}
+
+/// (0.7.7) The same hash of files already unpacked (name, bytes)
+pub fn hash_files(files: &[(String, Vec<u8>)]) -> String {
+    let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = Sha256::new();
-    for (name, bytes) in &files {
+    for (name, bytes) in sorted {
         h.update(name.as_bytes());
         h.update([0u8]);
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     }
-    Ok(h.finalize().iter().map(|b| format!("{:02x}", b)).collect())
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// The approved mods' content hashes
@@ -219,9 +236,25 @@ pub fn mod_requests(data: &Path) -> Vec<(String, String, u64)> {
 /// The vault's own zip of an approved map in this folder, when there is one
 pub fn vault_map_zip(db: &rusqlite::Connection, data: &Path, folder: &str) -> Option<Vec<u8>> {
     let id: i64 = db
-        .query_row("SELECT id FROM maps WHERE folder = ?1 AND status = 'approved' ORDER BY version DESC, id DESC LIMIT 1", [folder], |r| r.get(0))
+        .query_row("SELECT id FROM maps WHERE kind = 'map' AND folder = ?1 AND status = 'approved' ORDER BY version DESC, id DESC LIMIT 1", [folder], |r| r.get(0))
         .ok()?;
     std::fs::read(data.join("maps").join(format!("{}.zip", id))).ok()
+}
+
+/// (0.7.7) An approved mod of the vault with this content hash: a lobby may pass it on as it may an approved_mods.txt one
+pub fn vault_mod_approved(db: &rusqlite::Connection, hash: &str) -> bool {
+    !hash.is_empty() && db.query_row("SELECT COUNT(*) FROM maps WHERE kind = 'mod' AND status = 'approved' AND content = ?1", [hash], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+}
+
+/// (0.7.7) The vault took this out after a report (hidden or removed): its content hash, or (no hash given: a map) its folder with no
+/// approved copy left. A lobby never passes such files on.
+pub fn vault_taken_out(db: &rusqlite::Connection, kind: &str, folder: &str, hash: Option<&str>) -> bool {
+    let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| db.query_row(sql, p, |r| r.get::<_, i64>(0)).unwrap_or(0);
+    if let Some(h) = hash {
+        return count("SELECT COUNT(*) FROM maps WHERE content = ?1 AND content != '' AND status IN ('hidden', 'removed')", &[&h]) > 0;
+    }
+    count("SELECT COUNT(*) FROM maps WHERE kind = ?1 AND folder = ?2 AND status IN ('hidden', 'removed')", &[&kind, &folder]) > 0
+        && count("SELECT COUNT(*) FROM maps WHERE kind = ?1 AND folder = ?2 AND status = 'approved'", &[&kind, &folder]) == 0
 }
 
 /// Old replays let go: older than REPLAY_DAYS, or past a player's REPLAYS_PER_PLAYER newest. Returns how many.

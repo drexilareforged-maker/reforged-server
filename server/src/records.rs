@@ -94,6 +94,38 @@ CREATE TABLE IF NOT EXISTS maps (
     downloads INTEGER NOT NULL DEFAULT 0,
     preview INTEGER NOT NULL DEFAULT 0
 );
+-- (0.7.7) the vault's reports of a map or mod (any account may report; a copyright notice carries the DMCA-style statements)
+CREATE TABLE IF NOT EXISTS vault_reports (
+    id INTEGER PRIMARY KEY,
+    item_id INTEGER NOT NULL,
+    reporter INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    work TEXT NOT NULL DEFAULT '',
+    contact TEXT NOT NULL DEFAULT '',
+    signature TEXT NOT NULL DEFAULT '',
+    good_faith INTEGER NOT NULL DEFAULT 0,
+    authorised INTEGER NOT NULL DEFAULT 0,
+    created INTEGER NOT NULL,
+    outcome TEXT NOT NULL DEFAULT '',
+    resolved_by INTEGER NOT NULL DEFAULT 0,
+    resolved_at INTEGER NOT NULL DEFAULT 0,
+    admin_note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS vault_reports_item ON vault_reports (item_id);
+-- (0.7.7) an uploader's counter-notice to one report
+CREATE TABLE IF NOT EXISTS vault_counters (
+    id INTEGER PRIMARY KEY,
+    report_id INTEGER NOT NULL UNIQUE,
+    item_id INTEGER NOT NULL,
+    uploader INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    name TEXT NOT NULL,
+    contact TEXT NOT NULL,
+    good_faith INTEGER NOT NULL DEFAULT 0,
+    accurate INTEGER NOT NULL DEFAULT 0,
+    created INTEGER NOT NULL
+);
 ";
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
@@ -124,8 +156,59 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     add("replays", "beats", "INTEGER NOT NULL DEFAULT 0")?;
     add("users", "reset_hash", "TEXT NOT NULL DEFAULT ''")?;
     add("users", "reset_until", "INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute_batch(SCHEMA).map_err(|e| format!("cannot set up the tables: {}", e))?;
+    // (0.7.7) the vault takes mods too, and records the upload terms, the uploader's licence choice and what a report did
+    add("maps", "kind", "TEXT NOT NULL DEFAULT 'map'")?;
+    add("maps", "uid", "TEXT NOT NULL DEFAULT ''")?;
+    add("maps", "content", "TEXT NOT NULL DEFAULT ''")?;
+    add("maps", "unpacked", "INTEGER NOT NULL DEFAULT 0")?;
+    add("maps", "files", "INTEGER NOT NULL DEFAULT 0")?;
+    add("maps", "terms_version", "TEXT NOT NULL DEFAULT ''")?;
+    add("maps", "terms_at", "INTEGER NOT NULL DEFAULT 0")?;
+    add("maps", "licence", "TEXT NOT NULL DEFAULT ''")?;
+    add("maps", "hidden_from", "TEXT NOT NULL DEFAULT ''")?;
+    add("maps", "status_at", "INTEGER NOT NULL DEFAULT 0")?;
+    add("maps", "version_text", "TEXT NOT NULL DEFAULT ''")?;
+    // (the admins' own additions, credited: the original author, the licence the original is under, a link to the source)
+    add("maps", "orig_author", "TEXT NOT NULL DEFAULT ''")?;
+    add("maps", "licence_name", "TEXT NOT NULL DEFAULT ''")?;
+    add("maps", "source_url", "TEXT NOT NULL DEFAULT ''")?;
+    // lookups by content hash, by mod uid and by folder
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS maps_content ON maps (content); CREATE INDEX IF NOT EXISTS maps_uid ON maps (uid); CREATE INDEX IF NOT EXISTS maps_folder ON maps (folder);")
+        .map_err(|e| format!("cannot index the vault: {}", e))?;
     conn.execute_batch(SCHEMA).map_err(|e| format!("cannot set up the new tables: {}", e))?;
     Ok(())
+}
+
+/// (0.7.7) What the vault is told of a new map or mod
+pub struct NewItem<'a> {
+    pub kind: &'a str,
+    pub folder: &'a str,
+    pub name: &'a str,
+    pub author: &'a str,
+    pub description: &'a str,
+    pub players: i64,
+    pub size: &'a str,
+    pub version: i64,
+    /// A mod's version as its mod_info.lua writes it ("1.2"); a map's is empty
+    pub version_text: &'a str,
+    pub uploader: i64,
+    pub permission: &'a str,
+    pub note: &'a str,
+    pub bytes: i64,
+    pub sha256: &'a str,
+    pub uid: &'a str,
+    pub content: &'a str,
+    pub unpacked: i64,
+    pub files: i64,
+    pub terms_version: &'a str,
+    pub licence: &'a str,
+    /// An admin's own addition: the original's author, the licence it is under (its name) and a link to its source; empty otherwise
+    pub orig_author: &'a str,
+    pub licence_name: &'a str,
+    pub source_url: &'a str,
+    /// "approved" for an admin's addition (the admin is the one who looks), else "pending"
+    pub status: &'a str,
 }
 
 /// Text searched for with LIKE: its own % _ and \ taken as themselves (the queries say ESCAPE '\\').
@@ -539,17 +622,31 @@ impl Db {
 
     // --- the map vault ---
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_map(&self, folder: &str, name: &str, author: &str, description: &str, players: i64, size: &str, version: i64, uploader: i64, permission: &str, note: &str,
-                   bytes: i64, sha256: &str) -> Result<i64, String> {
-        if let Some(id) = self.conn.query_row("SELECT id FROM maps WHERE sha256 = ?1", params![sha256], |r| r.get::<_, i64>(0)).optional().map_err(|e| e.to_string())? {
-            return Err(format!("That exact map is in the vault already (#{}).", id));
+    /// (0.7.7) A map or mod put in the vault, waiting for an admin, with the terms its uploader accepted
+    pub fn add_item(&self, n: &NewItem) -> Result<i64, String> {
+        if let Some(id) = self.conn.query_row("SELECT id FROM maps WHERE sha256 = ?1", params![n.sha256], |r| r.get::<_, i64>(0)).optional().map_err(|e| e.to_string())? {
+            return Err(format!("That exact {} is in the vault already (#{}).", n.kind, id));
         }
+        // the same files, zipped another way, after a report took them out: not again
+        if !n.content.is_empty() {
+            if let Some(id) = self.conn.query_row("SELECT id FROM maps WHERE content = ?1 AND status IN ('hidden', 'removed')", params![n.content], |r| r.get::<_, i64>(0)).optional().map_err(|e| e.to_string())? {
+                return Err(format!("These files were taken out of the vault after a report (#{}), so they can't be shared again as they are.", id));
+            }
+        }
+        if n.kind == "mod" {
+            if let Some(id) = self.conn.query_row("SELECT id FROM maps WHERE kind = 'mod' AND uid = ?1 AND version_text = ?2 AND status IN ('pending', 'approved', 'hidden')",
+                                                  params![n.uid, n.version_text], |r| r.get::<_, i64>(0)).optional().map_err(|e| e.to_string())? {
+                return Err(format!("A mod with that uid and version is in the vault already (#{}): raise the version in its mod_info.lua to share a changed copy.", id));
+            }
+        }
+        let t = now();
         self.conn
             .execute(
-                "INSERT INTO maps (folder, name, author, description, players, size, version, uploader, permission, note, bytes, sha256, created)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![folder, name, author, description, players, size, version, uploader, permission, note, bytes, sha256, now()],
+                "INSERT INTO maps (folder, name, author, description, players, size, version, uploader, permission, note, bytes, sha256, created,
+                                   kind, uid, content, unpacked, files, terms_version, terms_at, licence, status_at, version_text, orig_author, licence_name, source_url, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                params![n.folder, n.name, n.author, n.description, n.players, n.size, n.version, n.uploader, n.permission, n.note, n.bytes, n.sha256, t,
+                        n.kind, n.uid, n.content, n.unpacked, n.files, n.terms_version, t, n.licence, t, n.version_text, n.orig_author, n.licence_name, n.source_url, n.status],
             )
             .map_err(|e| e.to_string())?;
         Ok(self.conn.last_insert_rowid())
@@ -559,32 +656,42 @@ impl Db {
         self.conn.query_row("SELECT COUNT(*) FROM maps WHERE uploader = ?1 AND created > ?2", params![uploader, now() - 86400], |r| r.get(0)).unwrap_or(0)
     }
 
-    fn map_of_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    pub(crate) fn map_of_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         Ok(json!({
             "id": r.get::<_, i64>(0)?, "folder": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "author": r.get::<_, String>(3)?,
             "description": r.get::<_, String>(4)?, "players": r.get::<_, i64>(5)?, "size": r.get::<_, String>(6)?, "version": r.get::<_, i64>(7)?,
             "uploader": r.get::<_, String>(8)?, "permission": r.get::<_, String>(9)?, "note": r.get::<_, String>(10)?, "bytes": r.get::<_, i64>(11)?,
             "sha256": r.get::<_, String>(12)?, "created": r.get::<_, i64>(13)?, "status": r.get::<_, String>(14)?, "review": r.get::<_, String>(15)?,
             "downloads": r.get::<_, i64>(16)?, "preview": r.get::<_, i64>(17)? != 0, "uploader_id": r.get::<_, i64>(18)?,
+            "kind": r.get::<_, String>(19)?, "uid": r.get::<_, String>(20)?, "content": r.get::<_, String>(21)?, "unpacked": r.get::<_, i64>(22)?,
+            "files": r.get::<_, i64>(23)?, "licence": r.get::<_, String>(24)?, "terms_version": r.get::<_, String>(25)?, "terms_at": r.get::<_, i64>(26)?,
+            "hidden_from": r.get::<_, String>(27)?, "version_text": r.get::<_, String>(28)?,
+            "orig_author": r.get::<_, String>(29)?, "licence_name": r.get::<_, String>(30)?, "source_url": r.get::<_, String>(31)?,
         }))
     }
 
-    const MAP_COLS: &'static str =
-        "m.id, m.folder, m.name, m.author, m.description, m.players, m.size, m.version, u.name, m.permission, m.note, m.bytes, m.sha256, m.created, m.status, m.review, m.downloads, m.preview, m.uploader";
+    pub(crate) const MAP_COLS: &'static str =
+        "m.id, m.folder, m.name, m.author, m.description, m.players, m.size, m.version, u.name, m.permission, m.note, m.bytes, m.sha256, m.created, m.status, m.review, m.downloads, m.preview, m.uploader,
+         m.kind, m.uid, m.content, m.unpacked, m.files, m.licence, m.terms_version, m.terms_at, m.hidden_from, m.version_text, m.orig_author, m.licence_name, m.source_url";
 
     /// The vault's maps for `viewer`: the approved ones, and their own still waiting (every one for an admin, `all`).
     /// `q`: words in the name, author or folder.
     pub fn maps(&self, viewer: i64, all: bool, q: &str) -> Vec<Value> {
+        self.items(viewer, all, q, "map")
+    }
+
+    /// (0.7.7) The same for `kind` "map" or "mod" ("" for both)
+    pub fn items(&self, viewer: i64, all: bool, q: &str, kind: &str) -> Vec<Value> {
         let like = format!("%{}%", like_escaped(q.trim()));
         let mut st = self
             .conn
             .prepare(&format!(
-                "SELECT {} FROM maps m JOIN users u ON u.id = m.uploader WHERE (m.status = 'approved' OR m.uploader = ?1 OR ?2 = 1)
+                "SELECT {} FROM maps m JOIN users u ON u.id = m.uploader WHERE (m.status = 'approved' OR m.uploader = ?1 OR ?2 = 1) AND (?4 = '' OR m.kind = ?4)
                    AND (m.name LIKE ?3 ESCAPE '\\' OR m.author LIKE ?3 ESCAPE '\\' OR m.folder LIKE ?3 ESCAPE '\\') ORDER BY m.status = 'approved', m.id DESC LIMIT 500",
                 Self::MAP_COLS
             ))
             .unwrap();
-        st.query_map(params![viewer, all as i64, like], Self::map_of_row).unwrap().filter_map(Result::ok).collect()
+        st.query_map(params![viewer, all as i64, like, kind], Self::map_of_row).unwrap().filter_map(Result::ok).collect()
     }
 
     pub fn map(&self, id: i64) -> Option<Value> {
@@ -596,7 +703,7 @@ impl Db {
     }
 
     pub fn set_map_status(&self, id: i64, status: &str, review: &str) -> bool {
-        self.conn.execute("UPDATE maps SET status = ?1, review = ?2 WHERE id = ?3", params![status, review, id]).unwrap_or(0) > 0
+        self.conn.execute("UPDATE maps SET status = ?1, review = ?2, status_at = ?4 WHERE id = ?3", params![status, review, id, now()]).unwrap_or(0) > 0
     }
 
     pub fn map_downloaded(&self, id: i64) {
@@ -618,7 +725,9 @@ impl Db {
             "games_today": self.conn.query_row("SELECT COUNT(*) FROM games WHERE started > ?1", params![day], |r| r.get::<_, i64>(0)).unwrap_or(0),
             "rated_games": one("SELECT COUNT(*) FROM games WHERE rated = 1"),
             "replays": one("SELECT COUNT(*) FROM replays"),
-            "maps": one("SELECT COUNT(*) FROM maps WHERE status = 'approved'"),
+            "maps": one("SELECT COUNT(*) FROM maps WHERE status = 'approved' AND kind = 'map'"),
+            "mods": one("SELECT COUNT(*) FROM maps WHERE status = 'approved' AND kind = 'mod'"),
+            "vault_reports_open": one("SELECT COUNT(*) FROM vault_reports WHERE outcome = ''"),
             "maps_waiting": one("SELECT COUNT(*) FROM maps WHERE status = 'pending'"),
             "reports_open": one("SELECT COUNT(*) FROM reports WHERE done = 0"),
         })

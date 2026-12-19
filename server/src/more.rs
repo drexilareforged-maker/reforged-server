@@ -13,8 +13,9 @@
 //   GET  /api/v1/live/{game}?from=N        bytes of its replay from N, as far as the delay allows (X-Live-Total,
 //                                          X-Live-Ended)
 //   GET  /api/v1/maps?q=                   the map vault: approved maps, and your own waiting ones
-//   POST /api/v1/maps?folder=&name=&author=&players=&size=&version=&description=&permission=author|allowed&note=
-//                                          a map's folder as a zip (vault.rs checks it); it waits for an admin
+//   POST /api/v1/maps?folder=&name=&author=&players=&size=&version=&description=&permission=author|allowed&note=&licence=&terms=1&rights=1
+//                                          a map's folder as a zip (vault.rs checks it); it waits for an admin. (0.7.7)
+//                                          terms=1 and rights=1 are required, and mods go the same way: src/community.rs
 //   GET  /api/v1/maps/{id}/file   GET|POST /api/v1/maps/{id}/preview (a PNG, the uploader's)
 //   POST /api/v1/reports {name, reason}    a player reported, with the lobby's last chat lines (0.7.3: routed in
 //                                          problems.rs, which also takes the launcher's problem reports on that path)
@@ -24,7 +25,7 @@
 //   POST /api/v1/admin/notice {text, minutes} or {clear: true}   the notice before maintenance, to everyone
 //   POST /api/v1/admin/maps/{id} {status: approved|rejected|pending, review}
 use crate::api::{auth, bad, clean, ApiError, Res};
-use crate::db::{hex, now};
+use crate::db::now;
 use crate::records::Army;
 use crate::App;
 use axum::body::{Body, Bytes};
@@ -35,7 +36,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -370,50 +370,8 @@ async fn maps(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<H
 }
 
 async fn map_upload(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
-    let user = auth(&app, &headers)?;
-    let get = |k: &str, max: usize| clean(q.get(k).map(String::as_str).unwrap_or(""), max);
-    let folder = get("folder", 60);
-    if !crate::vault::valid_folder(&folder) {
-        return Err(bad("A map's folder name is letters, digits, spaces, _ - and ."));
-    }
-    if crate::vault::an_original_map(&folder) {
-        return Err(bad("That's one of the original game's maps: every player has those already, and they aren't ours to pass on."));
-    }
-    let permission = get("permission", 20);
-    let note = get("note", 300);
-    if permission != "author" && permission != "allowed" {
-        return Err(bad("Say whether you made this map or its author allows sharing it."));
-    }
-    if permission == "allowed" && note.len() < 4 {
-        return Err(bad("Say where its author allows sharing it (a link, or their words)."));
-    }
-    let author = get("author", 60);
-    if author.is_empty() {
-        return Err(bad("Name the map's author."));
-    }
-    if body.len() > crate::vault::MAX_ZIP {
-        return Err(bad("That map is too large for the vault (64 MB at most)."));
-    }
-    let files = crate::vault::check_map_zip(&body, &folder).map_err(bad)?;
-    let num = |k: &str| q.get(k).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-    let sha = hex(&Sha256::digest(&body));
-    let id = {
-        let db = app.db.lock().unwrap();
-        if db.maps_today(user.id) >= crate::vault::MAPS_PER_DAY {
-            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "That's the day's limit of maps for your account.".into()));
-        }
-        let name = get("name", 80);
-        db.add_map(&folder, if name.is_empty() { &folder } else { &name }, &author, &get("description", 1000), num("players").clamp(0, 16), &get("size", 20),
-                   num("version").max(1), user.id, &permission, &note, body.len() as i64, &sha)
-            .map_err(bad)?
-    };
-    let dir = app.data.join("maps");
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{}.zip", id)), &body)) {
-        let _ = app.db.lock().unwrap().set_map_status(id, "rejected", "not kept: the server couldn't write it");
-        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("The map couldn't be kept: {}", e)));
-    }
-    println!("sc64-server: {} put map {} ({}, {} files, {} bytes) in the vault: waits for an admin", user.name, id, folder, files, body.len());
-    Ok(Json(json!({ "id": id, "status": "pending" })))
+    // (0.7.7) one upload path for maps and mods, with the terms and the right-to-share claim (src/community.rs)
+    crate::community::upload(app, headers, q, body, "map").await
 }
 
 fn map_for(app: &App, user_id: i64, id: i64) -> Result<Value, ApiError> {
@@ -612,8 +570,19 @@ async fn admin_map(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Pa
     if !["approved", "rejected", "pending"].contains(&b.status.as_str()) {
         return Err(bad("A map is approved, rejected or pending."));
     }
-    if !app.db.lock().unwrap().set_map_status(id, &b.status, &clean(&b.review, 300)) {
-        return Err(not_found("No such map in the vault."));
+    {
+        let db = app.db.lock().unwrap();
+        match db.map(id) {
+            None => return Err(not_found("No such map in the vault.")),
+            // (0.7.7) what a report took out, or its uploader withdrew, comes back only through the report tools
+            Some(m) if ["hidden", "removed", "withdrawn"].contains(&m["status"].as_str().unwrap_or("")) => {
+                return Err(bad("That one was taken out or withdrawn: restore it with the vault report tools (admin/vault/{id}/action)."));
+            }
+            Some(_) => {}
+        }
+        if !db.set_map_status(id, &b.status, &clean(&b.review, 300)) {
+            return Err(not_found("No such map in the vault."));
+        }
     }
     println!("sc64-server: {} set map {} {}", who.name, id, b.status);
     Ok(Json(json!({ "ok": true })))

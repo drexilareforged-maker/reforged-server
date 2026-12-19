@@ -30,7 +30,7 @@ fn usage() -> ! {
          sc64-server invite [COUNT] [--note TEXT] | invites | users | ban NAME [--days N] [--reason T] | unban NAME   [--data DIR]\n       \
          sc64-server mute NAME [--hours N] | unmute NAME | admin NAME on|off | reports [--all] | report-done ID   [--data DIR]\n       \
          sc64-server maps [--all] | approve-map ID | reject-map ID [--note T] | notice TEXT [--minutes N] | notice --clear | games   [--data DIR]\n       \
-         sc64-server signup open|invite | shared-files approved|open | approve-mod ZIP|HASH [--name T] | mod-requests | bad-names   [--data DIR]
+         sc64-server signup open|invite | vault-uploads on|off | shared-files approved|open | approve-mod ZIP|HASH [--name T] | mod-requests | bad-names   [--data DIR]
                 sc64-server keygen KEYFILE | sign KEYFILE launcher|game VERSION FILE [--notes TEXT]
                 sc64-server sign-mod KEYFILE ZIP --folder F --uid U --version V --url URL --content HASH --unpacked N"
     );
@@ -174,11 +174,11 @@ fn main() {
         }
         "maps" => {
             let db = open();
-            for m in db.maps(0, true, "") {
+            for m in db.items(0, true, "", "") {
                 if !has("--all") && m["status"] != "pending" {
                     continue;
                 }
-                println!("#{}  {}  {} ({}) by {}, sent by {}  [{}]  {}: {}  {} KB", m["id"], m["status"].as_str().unwrap_or(""), m["name"].as_str().unwrap_or(""),
+                println!("#{}  {} {}  {} ({}) by {}, sent by {}  [{}]  {}: {}  {} KB", m["id"], m["kind"].as_str().unwrap_or("map"), m["status"].as_str().unwrap_or(""), m["name"].as_str().unwrap_or(""),
                          m["folder"].as_str().unwrap_or(""), m["author"].as_str().unwrap_or(""), m["uploader"].as_str().unwrap_or(""), stamp(m["created"].as_i64().unwrap_or(0)),
                          if m["permission"] == "author" { "made it themselves" } else { "the author allows it" }, m["note"].as_str().unwrap_or(""), m["bytes"].as_i64().unwrap_or(0) / 1024);
             }
@@ -205,6 +205,20 @@ fn main() {
                     println!("sign-up needs an invite code");
                 }
                 _ => println!("sign-up is {}", if sc64_server::safety::open_signup(&data) { "open" } else { "by invite code" }),
+            }
+        }
+        "vault-uploads" => {
+            let marker = data.join("vault_uploads_open");
+            match words.get(1).map(String::as_str) {
+                Some("on") => {
+                    std::fs::write(&marker, "").unwrap_or_else(|e| fail(&e.to_string()));
+                    println!("players may upload maps and mods to the vault (an admin looks at each before others see it)");
+                }
+                Some("off") => {
+                    let _ = std::fs::remove_file(&marker);
+                    println!("the vault takes additions from admins only (players can still list and download)");
+                }
+                _ => println!("the vault takes additions from {}", if sc64_server::safety::vault_uploads_open(&data) { "players and admins" } else { "admins only" }),
             }
         }
         "shared-files" => {
