@@ -1,7 +1,8 @@
 // The community vault for maps AND mods (server 0.7.7, 2026-12-19: upload with a claim of the
 // right to share it, takedown reports, a notice in a lobby that offers the vault's copy of what it uses). The items sit
 // in the `maps` table (records.rs): `kind` is 'map' or 'mod'. The old /api/v1/maps lists maps only, so a launcher from
-// before 0.7.7 never sees a mod.
+// before 0.7.7 never sees a mod. (0.7.8: an admin's addition may be 512 MB, a player's stays 64 MB; an upload is written
+// to disk as it comes and checked from there, a download is sent from the disk: the server's memory stays small.)
 //   GET  /api/v1/mods?q=                     the vault's mods (approved ones, and your own)
 //   POST /api/v1/mods?folder=&licence=&terms=1&rights=1&permission=author|allowed&note=&author=&description=
 //                                            a mod's folder as a zip (its mod_info.lua names it: uid, name, version, author)
@@ -22,10 +23,10 @@ use crate::api::{auth, bad, clean, ApiError, Res};
 use crate::db::{hex, now, Db, User};
 use crate::records::NewItem;
 use crate::App;
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::{params, OptionalExtension};
@@ -47,7 +48,7 @@ const HIDE_AT_ONCE: [&str; 3] = ["copyright", "game_files", "harmful"];
 const PROGRAMS: [&str; 14] = ["exe", "dll", "bat", "cmd", "com", "msi", "scr", "ps1", "vbs", "vbe", "jar", "lnk", "sys", "pif"];
 
 pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
-    r.route("/api/v1/mods", get(mods).post(mod_upload).layer(DefaultBodyLimit::max(crate::vault::MAX_ZIP + 4096)))
+    r.route("/api/v1/mods", get(mods).post(mod_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/mods/{id}/file", get(mod_file))
         .route("/api/v1/vault/terms", get(terms))
         .route("/api/v1/vault/lookup", get(lookup))
@@ -151,7 +152,33 @@ fn valid_uid(u: &str) -> bool {
 // --- upload ---
 
 /// A map or mod put in the vault. `kind` "map" or "mod"; `q` the query; the zip in `body`.
-pub async fn upload(app: Arc<App>, headers: HeaderMap, q: HashMap<String, String>, body: Bytes, kind: &str) -> Res {
+pub async fn upload(app: Arc<App>, headers: HeaderMap, q: HashMap<String, String>, body: Body, kind: &str) -> Res {
+    // (0.7.8) A refusal before the body is read (not open yet, the terms, a name) is still answered after the body has come, as
+    // it was when the whole body was read first: a launcher still sending would otherwise meet a closed connection and report
+    // "can't be reached" in place of the server's words. At most what a player may send is read and dropped.
+    let mut slot = Some(body);
+    let r = upload_checked(app, headers, q, &mut slot, kind).await;
+    if matches!(&r, Err(ApiError(code, _)) if *code != StatusCode::PAYLOAD_TOO_LARGE) {
+        if let Some(rest) = slot.take() {
+            drain(rest, crate::vault::MAX_ZIP as u64 + 4096).await;
+        }
+    }
+    r
+}
+
+/// The request's body read and thrown away, up to `most` bytes
+async fn drain(mut body: Body, most: u64) {
+    use hyper::body::Body as _;
+    let mut seen: u64 = 0;
+    while seen <= most {
+        match std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await {
+            Some(Ok(frame)) => seen += frame.data_ref().map_or(0, |d| d.len() as u64),
+            _ => return,
+        }
+    }
+}
+
+async fn upload_checked(app: Arc<App>, headers: HeaderMap, q: HashMap<String, String>, slot: &mut Option<Body>, kind: &str) -> Res {
     let user = auth(&app, &headers)?;
     let get = |k: &str, max: usize| clean(q.get(k).map(String::as_str).unwrap_or(""), max);
     let word = if kind == "mod" { "mod" } else { "map" };
@@ -196,40 +223,65 @@ pub async fn upload(app: Arc<App>, headers: HeaderMap, q: HashMap<String, String
     if permission == "allowed" && note.len() < 4 {
         return Err(bad("Say where its author allows sharing it (a link, or their words)."));
     }
-    if body.len() > crate::vault::MAX_ZIP {
-        return Err(bad(format!("That {} is too large for the vault (64 MB at most).", word)));
+    // (0.7.8) an admin's addition may be 512 MB, a player's stays 64 MB. The size is known from the request's head when
+    // it states one, so a refusal costs nothing; a body that states none (or lies) is counted as it comes.
+    let limit = crate::vault::zip_limit(admin);
+    let too_large = || ApiError(StatusCode::PAYLOAD_TOO_LARGE, format!("That {} is too large for the vault ({} MB at most).", word, limit >> 20));
+    if headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).map_or(false, |n| n > limit as u64) {
+        return Err(too_large());
     }
     if kind == "mod" && !plain_mod_folder(&folder) {
         return Err(bad("A mod's folder name is letters, digits and . _ - only (no spaces): the launcher unpacks a downloaded mod into a folder of that name."));
     }
-    if kind == "mod" {
-        crate::social::check_mod_zip(&body, &folder).map_err(bad)?;
-    } else {
-        crate::vault::check_map_zip(&body, &folder).map_err(bad)?;
+    // (0.7.8) the upload goes to a file in the vault's folder as it comes (never whole in memory: the server has 1 GB), is
+    // checked from that file, and becomes the item's file by a rename. Whatever goes wrong, the part file is removed.
+    let dir = app.data.join("maps");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("The {} couldn't be kept: {}", word, e)));
     }
-    let files = crate::safety::unpack_zip(&body).map_err(bad)?;
-    // (a mod's files inside its folder spelled exactly as the folder is: the launcher unpacks by that name)
-    if kind == "mod" {
-        let prefix = format!("{}/", folder);
-        if let Some((n, _)) = files.iter().find(|(n, _)| !n.starts_with(&prefix)) {
-            return Err(bad(format!("The zip holds {}, which isn't inside the folder {} (spelled just so).", n, folder)));
-        }
-    }
-    for (n, _) in &files {
-        if let Some(ext) = n.rsplit('.').next() {
-            if n.contains('.') && PROGRAMS.contains(&ext.to_ascii_lowercase().as_str()) {
-                return Err(bad(format!("The zip holds {}: a program. Maps and mods hold no programs.", n)));
-            }
-        }
-    }
-    let content = crate::safety::hash_files(&files);
-    let unpacked: i64 = files.iter().map(|(_, b)| b.len() as i64).sum();
+    let mut part = PartFile { path: dir.join(format!("upload-{}.part", hex(&rand::random::<[u8; 8]>()))), keep: false };
+    let (bytes, sha) = receive(slot.take().unwrap_or_default(), &part.path, limit).await.map_err(|e| match e {
+        Received::TooLarge => too_large(),
+        Received::Cut => bad("The upload broke off before it was whole."),
+        Received::Disk(m) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("The {} couldn't be kept: {}", word, m)),
+    })?;
+    let looked = {
+        let (path, folder, kind_s) = (part.path.clone(), folder.clone(), kind.to_string());
+        let want = (kind == "mod").then(|| format!("{}/mod_info.lua", folder.to_ascii_lowercase()));
+        let max_unpacked = if admin { crate::vault::MAX_UNPACKED_ADMIN } else { crate::vault::MAX_UNPACKED };
+        tokio::task::spawn_blocking(move || -> Result<crate::zipfile::Looked, String> {
+            let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            let check = |entries: &[crate::zipfile::Entry]| -> Result<(), String> {
+                let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+                if kind_s == "mod" {
+                    crate::social::check_mod_names(&names, &folder)?;
+                } else {
+                    crate::vault::check_map_names(&names, &folder)?;
+                }
+                for n in entries.iter().filter(|e| !e.is_folder()).map(|e| &e.name) {
+                    // (a mod's files inside its folder spelled exactly as the folder is: the launcher unpacks by that name)
+                    if kind_s == "mod" && !n.starts_with(&format!("{}/", folder)) {
+                        return Err(format!("The zip holds {}, which isn't inside the folder {} (spelled just so).", n, folder));
+                    }
+                    if let Some(ext) = n.rsplit('.').next() {
+                        if n.contains('.') && PROGRAMS.contains(&ext.to_ascii_lowercase().as_str()) {
+                            return Err(format!("The zip holds {}: a program. Maps and mods hold no programs.", n));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            crate::zipfile::look(&mut f, bytes, max_unpacked, want.as_deref(), &check)
+        })
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "The zip couldn't be checked.".into()))?
+        .map_err(bad)?
+    };
+    let (content, unpacked) = (looked.content.clone(), looked.unpacked as i64);
     let (mut name, mut author, mut description, mut uid, mut version_text, mut version) =
         (get("name", 80), get("author", 60), get("description", 1000), String::new(), String::new(), num(&q, "version").max(1));
     if kind == "mod" {
-        let want = format!("{}/mod_info.lua", folder.to_ascii_lowercase());
-        let info = files.iter().find(|(n, _)| n.to_ascii_lowercase() == want).map(|(_, b)| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
-        let m = parse_mod_info(&info);
+        let m = parse_mod_info(looked.wanted.as_deref().unwrap_or(""));
         let from = |k: &str, max: usize| clean(m.get(k).map(String::as_str).unwrap_or(""), max);
         uid = from("uid", 64);
         if !valid_uid(&uid) {
@@ -254,7 +306,6 @@ pub async fn upload(app: Arc<App>, headers: HeaderMap, q: HashMap<String, String
     if author.is_empty() {
         return Err(bad(format!("Name the {}'s author.", word)));
     }
-    let sha = hex(&Sha256::digest(&body));
     let id = {
         let db = app.db.lock().unwrap();
         if !admin && db.maps_today(user.id) >= crate::vault::MAPS_PER_DAY {
@@ -273,12 +324,12 @@ pub async fn upload(app: Arc<App>, headers: HeaderMap, q: HashMap<String, String
             uploader: user.id,
             permission: &permission,
             note: &note,
-            bytes: body.len() as i64,
+            bytes: bytes as i64,
             sha256: &sha,
             uid: &uid,
             content: &content,
             unpacked,
-            files: files.len() as i64,
+            files: looked.files as i64,
             terms_version: TERMS_VERSION,
             licence: &licence,
             orig_author: &orig_author,
@@ -288,12 +339,12 @@ pub async fn upload(app: Arc<App>, headers: HeaderMap, q: HashMap<String, String
         };
         db.add_item(&item).map_err(bad)?
     };
-    let dir = app.data.join("maps");
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{}.zip", id)), &body)) {
+    if let Err(e) = std::fs::rename(&part.path, dir.join(format!("{}.zip", id))) {
         let _ = app.db.lock().unwrap().set_map_status(id, "rejected", "not kept: the server couldn't write it");
         return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("The {} couldn't be kept: {}", word, e)));
     }
-    println!("sc64-server: {} put {} {} ({}, {} files, {} bytes, terms {}, licence {}) in the vault: {}", user.name, word, id, folder, files.len(), body.len(), TERMS_VERSION,
+    part.keep = true;
+    println!("sc64-server: {} put {} {} ({}, {} files, {} bytes, terms {}, licence {}) in the vault: {}", user.name, word, id, folder, looked.files, bytes, TERMS_VERSION,
              if licence.is_empty() { "none" } else { &licence }, if admin { "approved (an admin's addition)" } else { "waits for an admin" });
     Ok(Json(json!({ "id": id, "status": if admin { "approved" } else { "pending" }, "kind": kind, "content": content })))
 }
@@ -302,8 +353,58 @@ fn num(q: &HashMap<String, String>, k: &str) -> i64 {
     q.get(k).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)
 }
 
-async fn mod_upload(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
+async fn mod_upload(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Body) -> Res {
     upload(app, headers, q, body, "mod").await
+}
+
+/// An upload on its way to disk: removed unless it was kept (a refusal, a broken connection, a cancelled request)
+struct PartFile {
+    path: std::path::PathBuf,
+    keep: bool,
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+enum Received {
+    TooLarge,
+    Cut,
+    Disk(String),
+}
+
+/// (0.7.8) The request's body written to `path` as it arrives, at most `limit` bytes of it; returns its length and SHA-256.
+/// Memory held: the piece in hand and a 1 MB write buffer.
+async fn receive(body: Body, path: &std::path::Path, limit: usize) -> Result<(u64, String), Received> {
+    use hyper::body::Body as _;
+    use tokio::io::AsyncWriteExt;
+    let file = tokio::fs::File::create(path).await.map_err(|e| Received::Disk(e.to_string()))?;
+    let mut out = tokio::io::BufWriter::with_capacity(1024 * 1024, file);
+    let mut body = body;
+    let mut h = Sha256::new();
+    let mut total: u64 = 0;
+    loop {
+        match std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await {
+            None => break,
+            Some(Err(_)) => return Err(Received::Cut),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    total += data.len() as u64;
+                    if total > limit as u64 {
+                        return Err(Received::TooLarge);
+                    }
+                    h.update(&data);
+                    out.write_all(&data).await.map_err(|e| Received::Disk(e.to_string()))?;
+                }
+            }
+        }
+    }
+    out.flush().await.map_err(|e| Received::Disk(e.to_string()))?;
+    Ok((total, hex(&h.finalize())))
 }
 
 async fn mods(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
@@ -317,13 +418,12 @@ async fn mods(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<H
 async fn mod_file(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Response, ApiError> {
     let user = auth(&app, &headers)?;
     let m = visible_item(&app, user.id, id, Some("mod"))?;
-    let bytes = std::fs::read(app.data.join("maps").join(format!("{}.zip", id))).map_err(|_| not_found("That mod's file is missing."))?;
+    // (0.7.8) sent from the disk as it goes, not read whole into memory first (an item may be 512 MB)
+    let disposition = format!("attachment; filename=\"{}.zip\"", m["folder"].as_str().unwrap_or("mod"));
+    let r = crate::more::file_response(&app.data.join("maps").join(format!("{}.zip", id)), "application/zip", &[("content-disposition", disposition)])
+        .await
+        .ok_or_else(|| not_found("That mod's file is missing."))?;
     app.db.lock().unwrap().map_downloaded(id);
-    let mut r = (StatusCode::OK, Body::from(bytes)).into_response();
-    r.headers_mut().insert(header::CONTENT_TYPE, "application/zip".parse().unwrap());
-    if let Ok(v) = format!("attachment; filename=\"{}.zip\"", m["folder"].as_str().unwrap_or("mod")).parse() {
-        r.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-    }
     Ok(r)
 }
 

@@ -52,7 +52,7 @@ pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
         .route("/api/v1/games/{game}/result", post(game_result))
         .route("/api/v1/live", get(live_list))
         .route("/api/v1/live/{game}", get(live_get).post(live_post))
-        .route("/api/v1/maps", get(maps).post(map_upload).layer(DefaultBodyLimit::max(crate::vault::MAX_ZIP + 4096)))
+        .route("/api/v1/maps", get(maps).post(map_upload).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/maps/{id}/file", get(map_file))
         .route("/api/v1/maps/{id}/preview", get(map_preview).post(map_preview_upload))
         // (0.7.3: POST /api/v1/reports is routed in problems.rs, which also takes the launcher's problem reports there,
@@ -369,7 +369,7 @@ async fn maps(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<H
     Ok(Json(json!({ "maps": list, "admin": admin })))
 }
 
-async fn map_upload(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
+async fn map_upload(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Body) -> Res {
     // (0.7.7) one upload path for maps and mods, with the terms and the right-to-share claim (src/community.rs)
     crate::community::upload(app, headers, q, body, "map").await
 }
@@ -386,9 +386,31 @@ fn map_for(app: &App, user_id: i64, id: i64) -> Result<Value, ApiError> {
 async fn map_file(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Response, ApiError> {
     let user = auth(&app, &headers)?;
     let m = map_for(&app, user.id, id)?;
-    let bytes = std::fs::read(app.data.join("maps").join(format!("{}.zip", id))).map_err(|_| not_found("That map's file is missing."))?;
+    // (0.7.8) sent from the disk as it goes, not read whole into memory first (an item may be 512 MB)
+    let r = file_response(
+        &app.data.join("maps").join(format!("{}.zip", id)),
+        "application/zip",
+        &[("content-disposition", format!("attachment; filename=\"{}.zip\"", m["folder"].as_str().unwrap_or("map")))],
+    )
+    .await
+    .ok_or_else(|| not_found("That map's file is missing."))?;
     app.db.lock().unwrap().map_downloaded(id);
-    Ok(bytes_response("application/zip", bytes, &[("content-disposition", format!("attachment; filename=\"{}.zip\"", m["folder"].as_str().unwrap_or("map")))]))
+    Ok(r)
+}
+
+/// (0.7.8) A file as the answer, streamed from the disk (a 512 MB item never sits in memory); None: it can't be opened
+pub async fn file_response(path: &std::path::Path, content_type: &str, extra: &[(&str, String)]) -> Option<Response> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let len = file.metadata().await.ok()?.len();
+    let mut r = (StatusCode::OK, Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024))).into_response();
+    r.headers_mut().insert(header::CONTENT_TYPE, content_type.parse().ok()?);
+    r.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+    for (k, v) in extra {
+        if let (Ok(k), Ok(v)) = (header::HeaderName::from_bytes(k.as_bytes()), v.parse()) {
+            r.headers_mut().insert(k, v);
+        }
+    }
+    Some(r)
 }
 
 async fn map_preview(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Response, ApiError> {

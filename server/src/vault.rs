@@ -3,9 +3,24 @@
 // leave (and where), and every map waits for an admin before anyone else sees it. The original game's maps are never
 // taken: their folder names are refused here, and the uploader's launcher refuses any map whose .scmap is byte for
 // byte one of the game's own (it compares with the player's install).
-/// A map's zip, at most
+/// A map's or mod's zip from a player, at most
 pub const MAX_ZIP: usize = 64 * 1024 * 1024;
+/// (0.7.8) The same from an admin (two reworked community maps are 79 and 133 MB). Read from the request as it comes and
+/// kept on disk, never whole in memory (src/zipfile.rs).
+pub const MAX_ZIP_ADMIN: usize = 512 * 1024 * 1024;
+/// A zip's unpacked size together, at most (a "zip bomb" is refused): a player's, an admin's
+pub const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
+pub const MAX_UNPACKED_ADMIN: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAPS_PER_DAY: i64 = 5;
+
+/// The most bytes an upload may be: an admin's or a player's
+pub fn zip_limit(admin: bool) -> usize {
+    if admin {
+        MAX_ZIP_ADMIN
+    } else {
+        MAX_ZIP
+    }
+}
 
 /// The names of the files in a zip (its central directory). Err: it isn't a zip this reads (ZIP64 isn't needed: 64 MB).
 pub fn zip_names(d: &[u8]) -> Result<Vec<String>, String> {
@@ -51,12 +66,16 @@ pub fn an_original_map(folder: &str) -> bool {
 /// `name.vNNNN` (the folder versioned, its files not), else any `*_scenario.lua` straight inside the folder (a folder
 /// renamed by its player). Before, only `<folder>/<folder>_scenario.lua` passed, so no versioned map could be shared.
 pub fn check_map_zip(d: &[u8], folder: &str) -> Result<usize, String> {
-    let names = zip_names(d)?;
+    check_map_names(&zip_names(d)?, folder)
+}
+
+/// (0.7.8) The same check on the names alone (an upload's zip is read from the disk: src/zipfile.rs)
+pub fn check_map_names(names: &[String], folder: &str) -> Result<usize, String> {
     let lower = folder.to_ascii_lowercase();
     let prefix = format!("{}/", lower);
     let mut scenarios: Vec<String> = Vec::new();
     let mut scmap = false;
-    for n in &names {
+    for n in names {
         let l = n.replace('\\', "/").to_ascii_lowercase();
         if l.starts_with('/') || l.contains("../") || l.contains(':') || !l.starts_with(&prefix) {
             return Err(format!("The zip holds {}, which isn't inside the map's folder {}.", n, folder));

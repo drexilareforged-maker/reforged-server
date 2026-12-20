@@ -3,7 +3,7 @@
 # One program with SQLite. Build: cargo build --release (Windows here for tests; Linux on the rented server).
 [package]
 name = "sc64-server"
-version = "0.7.7"
+version = "0.7.8"
 edition = "2021"
 publish = false
 

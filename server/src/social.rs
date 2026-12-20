@@ -503,10 +503,17 @@ async fn lobby_file_upload(State(app): State<Arc<App>>, headers: HeaderMap, Path
         if key.0 == "map" {
             let vault = {
                 let db = app.db.lock().unwrap();
-                crate::safety::vault_map_zip(&db.conn, &app.data, &key.1)
+                crate::safety::vault_map_zip_path(&db.conn, &app.data, &key.1)
             };
             match vault {
-                Some(z) => body = z,
+                Some(path) => {
+                    // (0.7.8) an admin's addition may be far over 64 MB: a lobby holds its files in memory, so it passes on
+                    // only what it always did; the players get a larger map from the vault itself
+                    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > LOBBY_FILE_MAX as u64 {
+                        return Err(bad("That map is larger than a lobby passes on (64 MB): players get it from the vault."));
+                    }
+                    body = std::fs::read(&path).map_err(|_| bad("The vault's copy of that map couldn't be read."))?;
+                }
                 None => {
                     // (0.7.7) one a report took out of the vault says so
                     if crate::safety::vault_taken_out(&app.db.lock().unwrap().conn, "map", &key.1, None) {
@@ -550,10 +557,14 @@ async fn lobby_file_upload(State(app): State<Arc<App>>, headers: HeaderMap, Path
 
 /// A mod's zip: every file inside its folder, a mod_info.lua at its top
 pub fn check_mod_zip(d: &[u8], folder: &str) -> Result<usize, String> {
-    let names = crate::vault::zip_names(d)?;
+    check_mod_names(&crate::vault::zip_names(d)?, folder)
+}
+
+/// (0.7.8) The same check on the names alone (an upload's zip is read from the disk: src/zipfile.rs)
+pub fn check_mod_names(names: &[String], folder: &str) -> Result<usize, String> {
     let prefix = format!("{}/", folder.to_ascii_lowercase());
     let mut info = false;
-    for n in &names {
+    for n in names {
         let l = n.replace('\\', "/").to_ascii_lowercase();
         if l.starts_with('/') || l.contains("../") || l.contains(':') || !l.starts_with(&prefix) {
             return Err(format!("The zip holds {}, which isn't inside the mod's folder {}.", n, folder));

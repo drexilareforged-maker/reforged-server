@@ -20,6 +20,7 @@ pub mod setup;
 pub mod social;
 pub mod vault;
 pub mod words;
+pub mod zipfile;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -107,6 +108,15 @@ pub async fn start(cfg: Config) -> Result<Running, String> {
 /// The same, with the API's connections held to `limits` (src/guard.rs: handshake, first request, idle, per address)
 pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, String> {
     let db = db::Db::open(&cfg.data)?;
+    // (0.7.8) an upload cut off by a restart or a crash leaves its part file in the vault's folder; none is in progress now
+    if let Ok(dir) = std::fs::read_dir(cfg.data.join("maps")) {
+        for e in dir.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("upload-") && n.ends_with(".part") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     let relay_socket = Arc::new(tokio::net::UdpSocket::bind(cfg.relay).await.map_err(|e| format!("the relay's port {}: {}", cfg.relay, e))?);
     let relay_addr = relay_socket.local_addr().map_err(|e| e.to_string())?;
     let lobbies = Arc::new(Mutex::new(lobby::Lobbies::default()));

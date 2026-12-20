@@ -667,12 +667,14 @@ impl Db {
             "files": r.get::<_, i64>(23)?, "licence": r.get::<_, String>(24)?, "terms_version": r.get::<_, String>(25)?, "terms_at": r.get::<_, i64>(26)?,
             "hidden_from": r.get::<_, String>(27)?, "version_text": r.get::<_, String>(28)?,
             "orig_author": r.get::<_, String>(29)?, "licence_name": r.get::<_, String>(30)?, "source_url": r.get::<_, String>(31)?,
+            // (0.7.8) an admin's own addition with nothing to credit (credit=none): made here, by the team; the launcher says so
+            "made_here": r.get::<_, i64>(32)? != 0 && r.get::<_, String>(29)?.is_empty() && r.get::<_, String>(31)?.is_empty(),
         }))
     }
 
     pub(crate) const MAP_COLS: &'static str =
         "m.id, m.folder, m.name, m.author, m.description, m.players, m.size, m.version, u.name, m.permission, m.note, m.bytes, m.sha256, m.created, m.status, m.review, m.downloads, m.preview, m.uploader,
-         m.kind, m.uid, m.content, m.unpacked, m.files, m.licence, m.terms_version, m.terms_at, m.hidden_from, m.version_text, m.orig_author, m.licence_name, m.source_url";
+         m.kind, m.uid, m.content, m.unpacked, m.files, m.licence, m.terms_version, m.terms_at, m.hidden_from, m.version_text, m.orig_author, m.licence_name, m.source_url, u.admin";
 
     /// The vault's maps for `viewer`: the approved ones, and their own still waiting (every one for an admin, `all`).
     /// `q`: words in the name, author or folder.

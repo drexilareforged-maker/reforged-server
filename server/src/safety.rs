@@ -235,10 +235,15 @@ pub fn mod_requests(data: &Path) -> Vec<(String, String, u64)> {
 
 /// The vault's own zip of an approved map in this folder, when there is one
 pub fn vault_map_zip(db: &rusqlite::Connection, data: &Path, folder: &str) -> Option<Vec<u8>> {
+    std::fs::read(vault_map_zip_path(db, data, folder)?).ok()
+}
+
+/// (0.7.8) Where that zip is kept (a vault map may be 512 MB now: a caller looks at its size before it reads it)
+pub fn vault_map_zip_path(db: &rusqlite::Connection, data: &Path, folder: &str) -> Option<std::path::PathBuf> {
     let id: i64 = db
         .query_row("SELECT id FROM maps WHERE kind = 'map' AND folder = ?1 AND status = 'approved' ORDER BY version DESC, id DESC LIMIT 1", [folder], |r| r.get(0))
         .ok()?;
-    std::fs::read(data.join("maps").join(format!("{}.zip", id))).ok()
+    Some(data.join("maps").join(format!("{}.zip", id)))
 }
 
 /// (0.7.7) An approved mod of the vault with this content hash: a lobby may pass it on as it may an approved_mods.txt one
