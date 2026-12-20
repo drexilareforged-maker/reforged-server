@@ -3,7 +3,7 @@ f22bfd4676478cf70e13f71b103debb031754c2fd1a1c00073470eb97e5057db          80  .g
 069d4e62de0c429912145d01c1b4383f72e4702f4fa22459fef3b24664d83cb6         752  server/sc64-server.service
 931de6b273b1172623b714ffa0dd80a3201e8f17d82f3915955bfe372312393d        1086  LICENSE
 6c31b68e275b72ad559da55d8fa76c41a33c85e3c443b66a991a09d59cc6a764        1165  server/src/words.txt
-991c50538b76bf727bdfee977b65fce79904ff2bc3045c2bf64b12c8e1ba2a64        1796  server/Cargo.toml
+ab5ab692444a43983be440c0716f767f6505d60705d99b805d34e7b369597522        1796  server/Cargo.toml
 5b8292b07c9cd89f6a2d2c4e59762f3d4b6ade18badc0641772823bf59a32484        2642  shared/sc64-replay/Cargo.lock
 1929a80671efcea557aac128f1bab7a2d8da92884e8cae53acf0c40fbda5c007        3121  server/setup.sh
 695787bcb4d0b692e6041eca154389104336b52663da04f80edebae5f6d46013        4607  server/tests/delay_u8.rs
@@ -11,6 +11,7 @@ d2df4f872d536debdebb1c242c3e80656888cbfaf38507d5cf65c55766327a53        5176  se
 ca7517e9fc7b65555d197df1056ea221956d41c6e1780f24cd5c36e6bee7b529        5760  server/tests/downloads.rs
 210175d62a4c14217f1bf628d82db573215c77ab446396fd4b246a2ba6bb06b7        6233  server/tests/restrict_u4.rs
 cb7c8267f1dcdd9ba4b33fc074fa31992c9cf618d1d9f0a4b39d801e1cfd0ea6        6390  server/src/relay.rs
+eb9a60f2fec513970b7e0ab099d9965cc59ffd2f7a9a1bdafb2930372d07c142        6662  server/tests/need.rs
 856483a0dfc8de76a595aa0ad89d7d10376d6a65c53cdca2951e49c937ade5cd        6724  server/src/downloads.rs
 c84ae77f2adc04a7e56cb17ead3eb72f4e15e266c92f984a169797c73105ecd6        7811  server/src/games.rs
 a832309d4631fa71493c24eb8596221bd585f49d3045e2ea0032d81d4c6cb405        7942  server/src/words.rs
@@ -35,12 +36,12 @@ d0ed37792ca6d81577cee1d5499975e3856d3c63e87ddf699625164b4f860eae       24108  se
 b0440d9dd462ceea0ae12b6918fee4926dbb7bc48e403417d949a2eafacf372d       24666  server/tests/more.rs
 e804dd787bad1844e7eab90d6579250c7d9716c5111f83287259b0a59f494589       26609  server/src/chat.rs
 4ecfcfe8d41be48d5a61cb8527db5c63a0d49b85abeec360a1dfdb6fae964caa       28033  server/src/social.rs
-2a615ddfeace612fd57ff8e0da3df001bde43c5733a53345051a265f3aa841af       32751  server/src/lobby.rs
 7c8a51a3c2745ae40be6c8ca30d04dfe409d3705d12a9c05a7f7c2d55e48675b       34166  server/src/more.rs
 db73545e6f1168cf149ad9e14a6e98991e37ac7534065c3e49c5f7235cdd7cd2       35383  server/tests/vault2.rs
+f2fe65d309d8a586bcc1f558997aececd6cc20a21978a1b09c27ea099ac48e7a       35411  server/src/lobby.rs
 158e790a80d2cf9eb2a576265ca14135a8c254fbd899beafc6f8939d6e24a870       38563  server/src/records.rs
 7ce0a5d9f4c2ed6b7c698f3aaae58db407c28ba58a87dcbf62c85c2b4a3f525c       38793  server/src/api.rs
 c5e2a65fb7b3242b3ccea0b8622d73f134b435dc7b30a6f6145202aa788ed29a       40685  server/tests/api.rs
 72c234d4667696790c71fe81525c9370fc7077eddb2bbf3af868a958ed267592       44254  server/src/community.rs
-33c04ec9d6086a8f96feb6f50a659c7c78a8c72c74de98f8bd32d063ef38a00d       44401  server/Cargo.lock
+3a42216d51d90fbe9ff3d6b3e83a89afa2f0e33877cb7fcaf51a01563e452dde       44401  server/Cargo.lock
 4560cff85c4f15a002627a1b6e2443361243998961220b2c3a9ab8f956d0faa3       47958  server/src/setup.rs

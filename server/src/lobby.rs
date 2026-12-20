@@ -42,11 +42,52 @@ pub struct Member {
     /// (server 0.5.0) Its trips to the relay in ms and its PC's speed (a score its launcher measures), for the lobby
     pub ping: Option<u32>,
     pub cpu: Option<u32>,
+    /// (server 0.7.9) What its launcher says this PC lacks for the lobby: the map and the sim mods (by name), and how it
+    /// is getting them ("vault", "host", or not at all); shown to everyone, so the lobby says WHO is missing what
+    pub need: Option<Need>,
+}
+
+/// What a member lacks (from its launcher's { "need": { map, mods, how, pct } }); all of it bounded
+#[derive(Clone, Debug, PartialEq)]
+pub struct Need {
+    pub map: bool,
+    pub mods: Vec<String>,
+    pub how: String,
+    pub pct: Option<u8>,
+}
+
+impl Need {
+    /// The part a launcher sent, made safe: at most 8 mod names of 60 characters, "how" one of a few words, no control
+    /// characters; None when nothing is lacking
+    pub fn from_op(v: &Value) -> Option<Need> {
+        let clean = |s: &str, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>().trim().to_string();
+        let map = v.get("map").and_then(Value::as_bool).unwrap_or(false);
+        let mods: Vec<String> = v.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(|s| clean(s, 60)).filter(|s| !s.is_empty()).take(8).collect()).unwrap_or_default();
+        if !map && mods.is_empty() {
+            return None;
+        }
+        let how = match v.get("how").and_then(Value::as_str) {
+            Some("vault") => "vault",
+            Some("host") => "host",
+            _ => "",
+        }
+        .to_string();
+        let pct = v.get("pct").and_then(Value::as_u64).map(|p| p.min(100) as u8);
+        Some(Need { map, mods, how, pct })
+    }
+
+    pub fn json(&self) -> Value {
+        let mut v = json!({ "map": self.map, "mods": self.mods, "how": self.how });
+        if let Some(p) = self.pct {
+            v["pct"] = json!(p);
+        }
+        v
+    }
 }
 
 impl Member {
     fn new(user: User, ticket: [u8; 16], version: String) -> Member {
-        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None }
+        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None }
     }
 }
 
@@ -198,8 +239,16 @@ impl Lobby {
         v["code"] = json!(self.code);
         v["game"] = json!(self.game);
         v["host_id"] = json!(self.host);
-        v["members"] = json!(self.members.iter().map(|m| json!({"id": m.user.id, "name": m.user.name, "version": m.version,
-            "ready": m.ready || m.user.id == self.host, "ping": m.ping, "cpu": m.cpu})).collect::<Vec<_>>());
+        // (server 0.7.9: a launcher sends { "need": ... } only to a server that says it takes it; an older one would read it as a change of place)
+        v["need_ok"] = json!(true);
+        v["members"] = json!(self.members.iter().map(|m| {
+            let mut o = json!({"id": m.user.id, "name": m.user.name, "version": m.version,
+                "ready": m.ready || m.user.id == self.host, "ping": m.ping, "cpu": m.cpu});
+            if let Some(n) = &m.need {
+                o["need"] = n.json();
+            }
+            o
+        }).collect::<Vec<_>>());
         v["files"] = json!(self.files.keys().map(|(k, n)| json!({ "kind": k, "name": n })).collect::<Vec<_>>());
         v["seq"] = json!(self.next_seq);
         if let Some(s) = &self.setup {
@@ -475,6 +524,18 @@ impl Lobbies {
             if first {
                 let user = m.user.clone();
                 l.push("stats", Some(user));
+            }
+            return Ok(());
+        }
+        // (server 0.7.9: what this member lacks, at any time; told to the lobby when it changes)
+        if let Some(need) = op.get("need") {
+            let l = self.map.get_mut(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
+            let m = l.member_mut(user_id).ok_or("You aren't in that lobby.")?;
+            let now = Need::from_op(need);
+            if m.need != now {
+                m.need = now;
+                let user = m.user.clone();
+                l.push("need", Some(user));
             }
             return Ok(());
         }
