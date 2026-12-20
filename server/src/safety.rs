@@ -266,13 +266,13 @@ pub fn vault_taken_out(db: &rusqlite::Connection, kind: &str, folder: &str, hash
 pub fn prune_replays(db: &rusqlite::Connection, data: &Path) -> usize {
     let cutoff = crate::db::now() - REPLAY_DAYS * 86_400;
     let mut ids: Vec<i64> = Vec::new();
-    if let Ok(mut st) = db.prepare("SELECT id FROM replays WHERE created < ?1") {
+    if let Ok(mut st) = db.prepare("SELECT id FROM replays WHERE created < ?1 AND id NOT IN (SELECT replay_id FROM rsurv_runs WHERE keep = 1 AND replay_id IS NOT NULL)") {
         if let Ok(rows) = st.query_map([cutoff], |r| r.get::<_, i64>(0)) {
             ids.extend(rows.filter_map(|r| r.ok()));
         }
     }
     if let Ok(mut st) = db.prepare(
-        "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created DESC, id DESC) AS n FROM replays) WHERE n > ?1",
+        "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created DESC, id DESC) AS n FROM replays) WHERE n > ?1 AND id NOT IN (SELECT replay_id FROM rsurv_runs WHERE keep = 1 AND replay_id IS NOT NULL)",
     ) {
         if let Ok(rows) = st.query_map([REPLAYS_PER_PLAYER], |r| r.get::<_, i64>(0)) {
             ids.extend(rows.filter_map(|r| r.ok()));

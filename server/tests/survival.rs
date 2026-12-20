@@ -1,0 +1,402 @@
+// Reforged Survival on the server (src/survival.rs, 0.8.0), end to end on this PC (plain HTTP on 127.0.0.1, a scratch data
+// folder): the week's seed the server sets, a Ranked result with its replay and the rules that refuse one, the boards
+// (weekly and all time; rounds, then shorter time, then score), the top's replays kept, names only, and the limits.
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::PathBuf;
+use std::time::Duration;
+
+struct Server {
+    base: String,
+    data: PathBuf,
+}
+
+fn start(name: &str) -> Server {
+    let data = std::env::temp_dir().join(format!("sc64-survival-test-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let d = data.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let cfg = sc64_server::Config { data: d, http: "127.0.0.1:0".parse().unwrap(), relay: "127.0.0.1:0".parse().unwrap(), plain: true, live_delay: Some(Duration::from_secs(1)) };
+            let r = sc64_server::start(cfg).await.unwrap();
+            tx.send(r.http).unwrap();
+            std::future::pending::<()>().await;
+        });
+    });
+    let http = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    Server { base: format!("http://{}", http), data }
+}
+
+fn call(method: &str, url: &str, token: Option<&str>, body: Option<Value>) -> (u16, Value) {
+    let mut r = ureq::request(method, url);
+    if let Some(t) = token {
+        r = r.set("Authorization", &format!("Bearer {}", t));
+    }
+    let res = match body {
+        Some(b) => r.send_json(b),
+        None => r.call(),
+    };
+    match res {
+        Ok(resp) => (resp.status(), resp.into_json().unwrap_or(Value::Null)),
+        Err(ureq::Error::Status(code, resp)) => (code, resp.into_json().unwrap_or(Value::Null)),
+        Err(e) => panic!("{} {}: {}", method, url, e),
+    }
+}
+
+fn post_bytes(url: &str, token: &str, body: &[u8]) -> (u16, Value) {
+    match ureq::post(url).set("Authorization", &format!("Bearer {}", token)).send_bytes(body) {
+        Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
+        Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+        Err(e) => panic!("{}", e),
+    }
+}
+
+fn get_status_bytes(url: &str, token: &str) -> (u16, Vec<u8>) {
+    match ureq::get(url).set("Authorization", &format!("Bearer {}", token)).call() {
+        Ok(r) => {
+            let mut out = Vec::new();
+            let st = r.status();
+            r.into_reader().read_to_end(&mut out).unwrap();
+            (st, out)
+        }
+        Err(ureq::Error::Status(code, _)) => (code, Vec::new()),
+        Err(e) => panic!("{}", e),
+    }
+}
+
+fn users(s: &Server, names: &[&str]) -> Vec<String> {
+    let codes = sc64_server::db::Db::open(&s.data).unwrap().make_invites(names.len(), "test");
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let (st, v) = call("POST", &format!("{}/api/v1/signup", s.base), None, Some(json!({"invite": codes[i], "name": n, "password": format!("{}-secret-pass", n)})));
+            assert_eq!(st, 200, "{}", v);
+            v["token"].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+// --- a replay as the engine writes one (the same layout as shared/sc64-replay's own sample) ---
+fn lua_str(s: &str) -> Vec<u8> {
+    let mut v = vec![1u8];
+    v.extend_from_slice(s.as_bytes());
+    v.push(0);
+    v
+}
+fn table(pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut v = vec![4u8];
+    for (k, x) in pairs {
+        v.extend_from_slice(k);
+        v.extend_from_slice(x);
+    }
+    v.push(5);
+    v
+}
+
+struct R {
+    map: &'static str,
+    on: &'static str,
+    mode: &'static str,
+    seed: i64,
+    cheats: bool,
+    beats: u32,
+    nonce: u32,
+    extra: Option<(&'static str, &'static str)>,
+}
+
+fn replay(r: &R) -> Vec<u8> {
+    replay_with_mods(r, &[])
+}
+
+/// The same with game mods in its header: (uid, ui_only or None for a header that does not say)
+fn replay_with_mods(r: &R, game_mods: &[(&str, Option<bool>)]) -> Vec<u8> {
+    let mut d = Vec::new();
+    d.extend_from_slice(format!("Supreme Commander v1.50.3840\0\r\n\0Replay v1.9\r\n/maps/{0}/{0}.scmap\0\r\n\x1a\0", r.map).as_bytes());
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = game_mods
+        .iter()
+        .enumerate()
+        .map(|(i, (uid, ui))| {
+            let mut fields = vec![(lua_str("uid"), lua_str(uid)), (lua_str("name"), lua_str("A mod"))];
+            if let Some(b) = ui {
+                fields.push((lua_str("ui_only"), vec![3, *b as u8]));
+            }
+            ({ let mut k = vec![0u8]; k.extend_from_slice(&((i + 1) as f32).to_le_bytes()); k }, table(&fields))
+        })
+        .collect();
+    let mods = table(&entries);
+    d.extend_from_slice(&(mods.len() as u32).to_le_bytes());
+    d.extend_from_slice(&mods);
+    let mut pairs = vec![
+        (lua_str("ReforgedRSurvival"), lua_str(r.on)),
+        (lua_str("ReforgedRSurvivalMode"), lua_str(r.mode)),
+        (lua_str("ReforgedRSurvivalSeed"), lua_str(&r.seed.to_string())),
+        (lua_str("CheatsEnabled"), lua_str(if r.cheats { "true" } else { "false" })),
+    ];
+    if let Some((k, v)) = r.extra {
+        pairs.push((lua_str(k), lua_str(v)));
+    }
+    let opts = table(&pairs);
+    let scen = table(&[(lua_str("Options"), opts)]);
+    d.extend_from_slice(&(scen.len() as u32).to_le_bytes());
+    d.extend_from_slice(&scen);
+    d.push(1);
+    d.extend_from_slice(b"Commander\0");
+    d.extend_from_slice(&u32::MAX.to_le_bytes());
+    d.push(r.cheats as u8);
+    d.push(1);
+    let a = table(&[(lua_str("PlayerName"), lua_str("Commander")), (lua_str("Human"), vec![3, 1])]);
+    d.extend_from_slice(&(a.len() as u32).to_le_bytes());
+    d.extend_from_slice(&a);
+    d.push(0);
+    d.push(255);
+    d.extend_from_slice(&r.nonce.to_le_bytes()); // (the game's seed: makes every file different)
+    for _ in 0..r.beats {
+        d.extend_from_slice(&[0, 7, 0, 1, 0, 0, 0]); // Advance(1)
+    }
+    d
+}
+
+fn good(seed: i64, beats: u32, nonce: u32) -> Vec<u8> {
+    replay(&R { map: "reforged_survival_crater.v0001", on: "on", mode: "ranked", seed, cheats: false, beats, nonce, extra: None })
+}
+
+fn week_seed(s: &Server, token: &str) -> (i64, i64) {
+    let (st, v) = call("GET", &format!("{}/api/v1/survival/seed", s.base), Some(token), None);
+    assert_eq!(st, 200, "{}", v);
+    (v["week"].as_i64().unwrap(), v["seed"].as_i64().unwrap())
+}
+
+fn send(s: &Server, token: &str, query: &str, body: &[u8]) -> (u16, Value) {
+    post_bytes(&format!("{}/api/v1/survival/results?{}", s.base, query), token, body)
+}
+
+fn run(s: &Server, token: &str, seed: i64, rounds: i64, seconds: i64, score: i64, nonce: u32) -> (u16, Value) {
+    send(s, token, &format!("mode=ranked&seed={}&rounds={}&seconds={}&score={}&build=ui-76", seed, rounds, seconds, score), &good(seed, seconds as u32 * 10 + 20, nonce))
+}
+
+#[test]
+fn the_week_and_its_seed_are_the_servers() {
+    let s = start("seed");
+    let t = users(&s, &["Alice"]);
+    let (st, _) = call("GET", &format!("{}/api/v1/survival/seed", s.base), None, None);
+    assert_eq!(st, 401, "a sign-in is needed");
+    let (st, v) = call("GET", &format!("{}/api/v1/survival/seed", s.base), Some(&t[0]), None);
+    assert_eq!(st, 200, "{}", v);
+    let (week, seed) = (v["week"].as_i64().unwrap(), v["seed"].as_i64().unwrap());
+    assert!((1_000_000..16_000_000).contains(&seed), "7 digits: {}", seed);
+    let (starts, ends, now) = (v["starts"].as_i64().unwrap(), v["ends"].as_i64().unwrap(), v["now"].as_i64().unwrap());
+    assert_eq!(ends - starts, 7 * 86_400);
+    assert!(starts <= now && now < ends, "now is in the week");
+    assert_eq!((starts / 86_400 + 3).rem_euclid(7), 0, "the week starts on a Monday (UTC)");
+    assert_eq!(week, sc64_server::survival::week_of(now));
+    // the same seed on every ask, for every player, and after a restart's re-read of the database
+    let t2 = users(&s, &["Bob"]);
+    assert_eq!(week_seed(&s, &t[0]), (week, seed));
+    assert_eq!(week_seed(&s, &t2[0]), (week, seed));
+    // an earlier week gets its own, once, and keeps it
+    let conn = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();
+    let a = sc64_server::survival::week_seed(&conn, week - 1);
+    assert_eq!(a, sc64_server::survival::week_seed(&conn, week - 1));
+    assert!((1_000_000..16_000_000).contains(&a));
+}
+
+#[test]
+fn a_ranked_result_with_its_replay_and_the_rules_that_refuse_one() {
+    let s = start("results");
+    let t = users(&s, &["Alice", "Bob"]);
+    let (week, seed) = week_seed(&s, &t[0]);
+    // no sign-in
+    let (st, _) = call("POST", &format!("{}/api/v1/survival/results?mode=ranked", s.base), None, None);
+    assert_eq!(st, 401);
+    // Practice is not counted; neither is another seed
+    let (st, e) = send(&s, &t[0], &format!("mode=easy&seed={}&rounds=0&seconds=100&score=10", seed), &good(seed, 1100, 1));
+    assert_eq!(st, 400, "{}", e);
+    assert!(e["error"].as_str().unwrap().contains("Ranked"), "{}", e);
+    let (st, e) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed + 1), &good(seed + 1, 1100, 2));
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("this week's seed"), "{} {}", st, e);
+    // numbers: missing, too large
+    let (st, _) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100", seed), &good(seed, 1100, 3));
+    assert_eq!(st, 400, "no score");
+    let (st, _) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=9999999&seconds=100&score=1", seed), &good(seed, 1100, 4));
+    assert_eq!(st, 400, "rounds out of range");
+    // the replay must be the run's
+    let (st, e) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed), b"not a replay at all");
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("Forged Alliance"), "{} {}", st, e);
+    let other_map = replay(&R { map: "SCMP_009", on: "on", mode: "ranked", seed, cheats: false, beats: 1100, nonce: 5, extra: None });
+    let (st, e) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed), &other_map);
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("Reforged Survival game"), "{} {}", st, e);
+    let off = replay(&R { map: "reforged_survival_crater.v0001", on: "off", mode: "ranked", seed, cheats: false, beats: 1100, nonce: 6, extra: None });
+    assert_eq!(send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed), &off).0, 400, "the mode off");
+    let practice = replay(&R { map: "reforged_survival_crater.v0001", on: "on", mode: "hard", seed, cheats: false, beats: 1100, nonce: 7, extra: None });
+    assert_eq!(send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed), &practice).0, 400, "a Practice game's replay");
+    let other_seed = replay(&R { map: "reforged_survival_crater.v0001", on: "on", mode: "ranked", seed: seed + 5, cheats: false, beats: 1100, nonce: 8, extra: None });
+    assert_eq!(send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed), &other_seed).0, 400, "the replay's seed is another");
+    let cheats = replay(&R { map: "reforged_survival_crater.v0001", on: "on", mode: "ranked", seed, cheats: true, beats: 1100, nonce: 9, extra: None });
+    let (st, e) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed), &cheats);
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("cheats"), "{} {}", st, e);
+    let (st, e) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=500&score=10", seed), &good(seed, 1100, 10));
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("shorter"), "more seconds than the replay holds: {} {}", st, e);
+    let timed = replay(&R { map: "reforged_survival_crater.v0001", on: "on", mode: "ranked", seed, cheats: false, beats: 1100, nonce: 12, extra: Some(("ReforgedRSurvivalTimes", "20,10,15,10")) });
+    let (st, e) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed), &timed);
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("test options"), "{} {}", st, e);
+    let (st, e) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=30&seconds=100&score=10", seed), &good(seed, 1100, 13));
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("less time"), "30 rounds in 100 seconds: {} {}", st, e);
+    // a good one
+    let rep = good(seed, 1100, 11);
+    let (st, ok) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=1234&build=ui-76", seed), &rep);
+    assert_eq!(st, 200, "{}", ok);
+    assert_eq!((ok["week"].as_i64(), ok["rank_week"].as_i64(), ok["rank_all"].as_i64(), ok["best_week"].as_bool()), (Some(week), Some(1), Some(1), Some(true)), "{}", ok);
+    // the same file again: one replay is one run; another player's copy of it too
+    let (st, e) = send(&s, &t[0], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=99999", seed), &rep);
+    assert_eq!(st, 409, "{}", e);
+    let (st, _) = send(&s, &t[1], &format!("mode=ranked&seed={}&rounds=0&seconds=100&score=99999", seed), &rep);
+    assert_eq!(st, 409, "another player's copy");
+    // its replay is in the vault, its player's
+    let (_, list) = call("GET", &format!("{}/api/v1/replays", s.base), Some(&t[0]), None);
+    let r0 = &list["replays"][0];
+    assert_eq!((r0["map"].as_str(), r0["uploader"].as_str()), (Some("reforged_survival_crater.v0001"), Some("Alice")), "{}", list);
+    assert_eq!(call("GET", &format!("{}/api/v1/replays", s.base), Some(&t[1]), None).1["replays"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_sim_mod_in_the_replay_refuses_the_run_and_a_ui_mod_does_not() {
+    let s = start("mods");
+    let t = users(&s, &["Alice"]);
+    let (_, seed) = week_seed(&s, &t[0]);
+    let q = format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed);
+    let base = |nonce: u32| R { map: "reforged_survival_crater.v0001", on: "on", mode: "ranked", seed, cheats: false, beats: 1100, nonce, extra: None };
+    // a sim mod (the header says nothing of UI-only, or says false)
+    let (st, e) = send(&s, &t[0], &q, &replay_with_mods(&base(31), &[("sim-mod", None)]));
+    assert!(st == 400 && e["error"].as_str().unwrap() == "That replay's game had mods on.", "{} {}", st, e);
+    let (st, e) = send(&s, &t[0], &q, &replay_with_mods(&base(32), &[("sim-mod", Some(false))]));
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("mods on"), "{} {}", st, e);
+    // a UI mod beside a sim mod is still a sim mod
+    let (st, e) = send(&s, &t[0], &q, &replay_with_mods(&base(33), &[("ui-mod", Some(true)), ("sim-mod", Some(false))]));
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("mods on"), "{} {}", st, e);
+    // nothing was kept
+    assert_eq!(call("GET", &format!("{}/api/v1/replays", s.base), Some(&t[0]), None).1["replays"].as_array().unwrap().len(), 0);
+    // UI-only mods change nothing in the game: counted
+    let (st, ok) = send(&s, &t[0], &q, &replay_with_mods(&base(34), &[("ui-mod", Some(true))]));
+    assert_eq!(st, 200, "{}", ok);
+}
+
+#[test]
+fn the_boards_rank_rounds_then_shorter_time_then_score() {
+    let s = start("boards");
+    let t = users(&s, &["Alice", "Bob", "Carol", "Dave", "Erin"]);
+    let (week, seed) = week_seed(&s, &t[0]);
+    let mut n = 100;
+    let mut go = |who: usize, rounds, seconds, score| {
+        n += 1;
+        let (st, v) = run(&s, &t[who], seed, rounds, seconds, score, n);
+        assert_eq!(st, 200, "{}", v);
+        v
+    };
+    go(0, 7, 900, 5000); // Alice: a weaker run first, then her best
+    let a = go(0, 10, 1500, 8000);
+    assert_eq!((a["rank_week"].as_i64(), a["best_week"].as_bool()), (Some(1), Some(true)));
+    let b = go(1, 10, 1400, 7000); // Bob: the same rounds in less time: above Alice
+    assert_eq!((b["rank_week"].as_i64(), b["best_week"].as_bool()), (Some(1), Some(true)));
+    go(2, 10, 1400, 9000); // Carol: the same rounds and time with more score: above Bob
+    go(3, 12, 3000, 100); // Dave: more rounds beats anything
+    let w = go(0, 6, 800, 1); // a worse run of Alice's does not change her place
+    assert_eq!((w["rank_week"].as_i64(), w["best_week"].as_bool()), (Some(4), Some(false)), "{}", w);
+    go(4, 3, 400, 10);
+    let (st, b) = call("GET", &format!("{}/api/v1/survival/board?scope=week", s.base), Some(&t[0]), None);
+    assert_eq!(st, 200, "{}", b);
+    let names: Vec<&str> = b["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Dave", "Carol", "Bob", "Alice", "Erin"], "{}", b);
+    assert_eq!((b["total"].as_i64(), b["week"].as_i64(), b["seed"].as_i64()), (Some(5), Some(week), Some(seed)));
+    let e0 = &b["entries"][0];
+    assert_eq!((e0["rank"].as_i64(), e0["rounds"].as_i64(), e0["seconds"].as_i64(), e0["score"].as_i64(), e0["build"].as_str()), (Some(1), Some(12), Some(3000), Some(100), Some("ui-76")));
+    // nothing personal: an entry holds only these fields
+    let mut keys: Vec<&String> = e0.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, vec!["build", "created", "name", "rank", "replay", "rounds", "run", "score", "seconds", "week"], "no address, no id of the account");
+    assert_eq!(b["mine"]["name"].as_str(), Some("Alice"));
+    assert_eq!(b["mine"]["rank"].as_i64(), Some(4));
+    // the limit, and the caller's own place beyond it
+    let (_, b2) = call("GET", &format!("{}/api/v1/survival/board?scope=week&limit=2", s.base), Some(&t[0]), None);
+    assert_eq!(b2["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(b2["mine"]["rank"].as_i64(), Some(4), "{}", b2);
+    // all time = the same players' bests; another week is empty
+    let (_, all) = call("GET", &format!("{}/api/v1/survival/board?scope=all", s.base), Some(&t[1]), None);
+    assert_eq!(all["entries"].as_array().unwrap().len(), 5);
+    assert_eq!(all["scope"].as_str(), Some("all"));
+    assert_eq!(all["mine"]["rank"].as_i64(), Some(3));
+    let (_, old) = call("GET", &format!("{}/api/v1/survival/board?scope=week&week={}", s.base, week - 1), Some(&t[1]), None);
+    assert_eq!((old["entries"].as_array().unwrap().len(), old["mine"].is_null()), (0, true));
+    assert_eq!(call("GET", &format!("{}/api/v1/survival/board?scope=week&week={}", s.base, week + 5), Some(&t[1]), None).0, 400, "a week that hasn't come");
+    assert_eq!(call("GET", &format!("{}/api/v1/survival/board?scope=nonsense", s.base), Some(&t[1]), None).0, 400);
+    assert_eq!(call("GET", &format!("{}/api/v1/survival/board", s.base), None, None).0, 401);
+    // me
+    let (_, me) = call("GET", &format!("{}/api/v1/survival/me", s.base), Some(&t[0]), None);
+    assert_eq!((me["name"].as_str(), me["best_week"]["rounds"].as_i64(), me["best_all"]["rank"].as_i64(), me["recent"].as_array().map(|a| a.len())), (Some("Alice"), Some(10), Some(4), Some(3)), "{}", me);
+    // a banned player leaves the boards
+    assert!(sc64_server::db::Db::open(&s.data).unwrap().set_banned("Dave", true));
+    let (_, b3) = call("GET", &format!("{}/api/v1/survival/board?scope=week", s.base), Some(&t[0]), None);
+    assert_eq!(b3["entries"][0]["name"].as_str(), Some("Carol"), "{}", b3);
+}
+
+#[test]
+fn the_top_keep_their_replays() {
+    let s = start("keep");
+    let t = users(&s, &["Alice", "Bob", "Carol"]);
+    let (_, seed) = week_seed(&s, &t[0]);
+    let ids: Vec<i64> = [(0usize, 9i64, 1u32), (1, 6, 2), (2, 2, 3)].iter().map(|&(who, rounds, nonce)| {
+        let (st, v) = run(&s, &t[who], seed, rounds, 1000, 10, nonce);
+        assert_eq!(st, 200, "{}", v);
+        v["id"].as_i64().unwrap()
+    }).collect();
+    // the board holds three; a top of two keeps Alice's and Bob's, not Carol's
+    let conn = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();
+    sc64_server::survival::refresh_keep(&conn, 2);
+    let kept: Vec<i64> = ids.iter().map(|id| conn.query_row("SELECT keep FROM rsurv_runs WHERE id = ?1", [id], |r| r.get(0)).unwrap()).collect();
+    assert_eq!(kept, vec![1, 1, 0]);
+    // every replay is old now; the vault's pruning lets go of Carol's only
+    conn.execute("UPDATE replays SET created = 1000", []).unwrap();
+    let n = sc64_server::safety::prune_replays(&conn, &s.data);
+    assert_eq!(n, 1, "only the one outside the top");
+    let files = |id: i64| s.data.join("replays").join(format!("{}.SCFAReplay", conn.query_row("SELECT replay_id FROM rsurv_runs WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap()));
+    assert!(files(ids[0]).is_file() && files(ids[1]).is_file());
+    assert!(!files(ids[2]).exists());
+    // who may fetch a run's replay: anyone signed in for a kept one, only its player for the others
+    let (st, bytes) = get_status_bytes(&format!("{}/api/v1/survival/runs/{}/replay", s.base, ids[0]), &t[2]);
+    assert_eq!(st, 200);
+    assert_eq!(bytes, good(seed, 10020, 1));
+    assert_eq!(get_status_bytes(&format!("{}/api/v1/survival/runs/{}/replay", s.base, ids[2]), &t[0]).0, 404, "not kept, not hers");
+    assert_eq!(get_status_bytes(&format!("{}/api/v1/survival/runs/{}/replay", s.base, ids[2]), &t[2]).0, 404, "hers, but let go");
+    assert_eq!(get_status_bytes(&format!("{}/api/v1/survival/runs/9999/replay", s.base), &t[0]).0, 404);
+    assert_eq!(get_status_bytes(&format!("{}/api/v1/survival/runs/{}/replay", s.base, ids[0]), "").0, 401);
+    // with the real top of 100 nothing here is lost
+    sc64_server::survival::refresh_keep(&conn, sc64_server::survival::TOP);
+    let all: i64 = conn.query_row("SELECT COUNT(*) FROM rsurv_runs WHERE keep = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(all, 3);
+}
+
+#[test]
+fn the_limits_answer_429() {
+    let s = start("limits");
+    let t = users(&s, &["Alice", "Bob"]);
+    let (_, seed) = week_seed(&s, &t[0]);
+    // results: 20 an hour for an account (a refused one counts too)
+    for i in 0..sc64_server::survival::RESULTS_PER_HOUR {
+        let (st, _) = send(&s, &t[0], &format!("mode=easy&seed={}&rounds=0&seconds=1&score=1", seed), b"x");
+        assert_eq!(st, 400, "call {}", i);
+    }
+    let (st, e) = send(&s, &t[0], &format!("mode=easy&seed={}&rounds=0&seconds=1&score=1", seed), b"x");
+    assert_eq!(st, 429, "{}", e);
+    // another account of the same address is still let in (its own 20), until the address's 60
+    let (st, _) = send(&s, &t[1], &format!("mode=easy&seed={}&rounds=0&seconds=1&score=1", seed), b"x");
+    assert_eq!(st, 400);
+    // reads: 60 a minute for an account
+    let mut last = 0;
+    for _ in 0..=sc64_server::survival::READS_PER_MINUTE {
+        last = call("GET", &format!("{}/api/v1/survival/board", s.base), Some(&t[1]), None).0;
+    }
+    assert_eq!(last, 429, "the 61st read of the minute");
+    assert_eq!(call("GET", &format!("{}/api/v1/survival/seed", s.base), Some(&t[0]), None).0, 200, "another account's reads are its own");
+}

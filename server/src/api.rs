@@ -29,6 +29,7 @@
 //        or ?game=<a lobby's game id>                    an online game's, from one of its players: one kept a game
 //   GET  /api/v1/replays/{id}/file
 //   GET  /api/v1/updates                                 the newest launcher and game build (<data>/files/manifest.json)
+//   (0.8.0) /api/v1/survival/*: the Reforged Survival mode's weekly seed, results and boards (src/survival.rs)
 //   GET  /files/{name}                                   a file the manifest names (<data>/files/<name>); (0.7.3) each
 //        download counted per file per day, nothing else (downloads.rs)
 // (0.7.3) /api/v1/status, /api/v1/updates, /api/v1/reports (problems.rs) and /files/* are also reached through
@@ -95,7 +96,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/replays/{id}/file", get(replay_file))
         .route("/api/v1/updates", get(updates))
         .route("/files/{name}", get(file));
-    crate::community::routes(crate::downloads::routes(crate::problems::routes(crate::chat::routes(crate::social::routes(crate::more::routes(r))))))
+    crate::survival::routes(crate::community::routes(crate::downloads::routes(crate::problems::routes(crate::chat::routes(crate::social::routes(crate::more::routes(r)))))))
         .layer(DefaultBodyLimit::max(MAX_REPLAY + 4096))
         .with_state(app)
 }

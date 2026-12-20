@@ -18,6 +18,7 @@ pub mod relay;
 pub mod safety;
 pub mod setup;
 pub mod social;
+pub mod survival;
 pub mod vault;
 pub mod words;
 pub mod zipfile;
@@ -51,6 +52,8 @@ pub struct App {
     pub chat_sent: Mutex<HashMap<i64, Vec<Instant>>>,
     /// (0.7.3) The launchers' problem reports from each address in the last hour (src/problems.rs; memory only)
     pub problem_limits: Mutex<problems::Limits>,
+    /// (0.8.0) Reforged Survival's limits (src/survival.rs; memory only)
+    pub rsurv_limits: Mutex<survival::Limits>,
 }
 
 pub fn hash_password(password: &str) -> String {
@@ -141,6 +144,7 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
         chat_tx: tokio::sync::watch::channel(0i64).0,
         chat_sent: Mutex::new(HashMap::new()),
         problem_limits: Mutex::new(problems::Limits::default()),
+        rsurv_limits: Mutex::new(survival::Limits::default()),
     });
     more::backfill_replay_lengths(&app);
     // (0.6.0) old replays let go, at the start and every six hours (src/safety.rs); (0.7.3) and the problem reports
@@ -149,7 +153,12 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
         let app = app.clone();
         tokio::spawn(async move {
             loop {
-                let (n, lines) = { let db = app.db.lock().unwrap(); (safety::prune_replays(&db.conn, &app.data), chat::prune(&db.conn)) };
+                let (n, lines) = {
+                    let db = app.db.lock().unwrap();
+                    // (0.8.0) the top of the survival boards keep their replays: marked before the pruning
+                    survival::refresh_keep(&db.conn, survival::TOP);
+                    (safety::prune_replays(&db.conn, &app.data), chat::prune(&db.conn))
+                };
                 if lines > 0 {
                     println!("sc64-server: {} old chat lines let go", lines);
                 }

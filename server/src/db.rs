@@ -105,6 +105,7 @@ impl Db {
         conn.execute_batch(SCHEMA).map_err(|e| format!("cannot set up the database: {}", e))?;
         crate::records::migrate(&conn)?;
         crate::chat::migrate(&conn)?;
+        crate::survival::migrate(&conn)?;
         Ok(Db { conn })
     }
 
