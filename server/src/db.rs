@@ -247,8 +247,9 @@ impl Db {
         }
         self.conn
             .execute(
-                "INSERT INTO replays (user_id, title, map, players, size, sha256, created, game) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![user_id, title, map, players, size, sha256, now(), game],
+                "INSERT INTO replays (user_id, title, map, players, size, sha256, created, game, public_from) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                // (0.8.1) an online game's replay is public from its upload; a hand upload never is
+                params![user_id, title, map, players, size, sha256, now(), game, game.map(|_| now())],
             )
             .map_err(|e| e.to_string())?;
         Ok((self.conn.last_insert_rowid(), true))

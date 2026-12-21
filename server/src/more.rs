@@ -310,10 +310,28 @@ async fn player(State(app): State<Arc<App>>, headers: HeaderMap, Path(name): Pat
 
 // --- live replays ---
 
+/// (0.8.1) May `user` watch game `game` live? Everyone signed in may, unless an account seated in that game has turned
+/// "Share my online replays with everyone" off: then only that game's own players (and the admins). The seated accounts
+/// are the game's record, and the lobby it was launched from while it still stands. Worked out at each call.
+pub fn live_allowed(app: &App, game: &str, user: i64) -> bool {
+    let mut seated: Vec<i64> = {
+        let l = app.lobbies.lock().unwrap();
+        l.map.values().find(|x| x.game == game).map(|x| x.launch_members.iter().map(|m| m.id).collect()).unwrap_or_default()
+    };
+    let db = app.db.lock().unwrap();
+    seated.extend(db.game_players(game));
+    !db.any_not_sharing(&seated) || seated.contains(&user) || db.is_admin(user)
+}
+
 async fn live_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
-    auth(&app, &headers)?;
-    let l = app.live.lock().unwrap();
-    Ok(Json(json!({ "live": l.list(), "delay": l.delay.as_secs() })))
+    let user = auth(&app, &headers)?;
+    let (mut list, delay) = {
+        let l = app.live.lock().unwrap();
+        (l.list(), l.delay.as_secs())
+    };
+    // (0.8.1) a game with a player who doesn't share isn't in the list, except for its own players
+    list.retain(|g| g["game"].as_str().map_or(false, |game| live_allowed(&app, game, user.id)));
+    Ok(Json(json!({ "live": list, "delay": delay })))
 }
 
 async fn live_post(State(app): State<Arc<App>>, headers: HeaderMap, Path(game): Path<String>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
@@ -343,6 +361,10 @@ async fn live_post(State(app): State<Arc<App>>, headers: HeaderMap, Path(game): 
 async fn live_get(State(app): State<Arc<App>>, headers: HeaderMap, Path(game): Path<String>, Query(q): Query<HashMap<String, String>>) -> Result<Response, ApiError> {
     let user = auth(&app, &headers)?;
     let from: usize = q.get("from").and_then(|s| s.parse().ok()).unwrap_or(0);
+    // (0.8.1) a game that isn't to be shared is answered as one that isn't there
+    if !live_allowed(&app, &game, user.id) {
+        return Err(not_found("That game isn't live (it may have ended a while ago: its replay is in the vault)."));
+    }
     // (0.5.0: a player of that battle coming back into it gets all of it, with no delay: they were in it)
     let rejoining = q.get("rejoin").map_or(false, |v| v == "1") && app.lobbies.lock().unwrap().was_in_game(&game, user.id);
     let l = app.live.lock().unwrap();

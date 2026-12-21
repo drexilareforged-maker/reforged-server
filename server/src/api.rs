@@ -25,6 +25,9 @@
 //   GET  /api/v1/lobbies/{id}/save                      (a member) the save, fetched before the launch
 //   GET  /api/v1/lobbies/{id}/events?after=N&wait=S      the events after N, waiting up to S seconds (at most 25) for one
 //   GET  /api/v1/replays?limit=N                         the vault's newest replays
+//        (0.8.1) &scope=online&offset=N&since=T&until=T   the online games' replays: the caller's own and the public ones
+//   GET/PUT /api/v1/me/settings {share_replays}          (0.8.1) the account's choice to share its online games' replays
+//        and live watching with every signed-in player (on by default)
 //   POST /api/v1/replays?title=..&map=..&players=..      a replay file as the body (an FA replay, 32 MB at most);
 //        or ?game=<a lobby's game id>                    an online game's, from one of its players: one kept a game
 //   GET  /api/v1/replays/{id}/file
@@ -94,6 +97,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/lobbies/{id}/view", get(lobby_view))
         .route("/api/v1/replays", get(replays).post(upload_replay))
         .route("/api/v1/replays/{id}/file", get(replay_file))
+        .route("/api/v1/me/settings", get(my_settings).put(set_my_settings).post(set_my_settings))
         .route("/api/v1/updates", get(updates))
         .route("/files/{name}", get(file));
     crate::survival::routes(crate::community::routes(crate::downloads::routes(crate::problems::routes(crate::chat::routes(crate::social::routes(crate::more::routes(r)))))))
@@ -602,6 +606,10 @@ async fn lobby_save(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
 }
 
 // (0.7.3) Only the replays the caller may see (their own online games', and the ones they put in); admins see all.
+// (0.8.1) With `scope=online`: the online games' replays, the caller's own and the public ones (an online game's replay
+// is public from its upload, or for the ones stored before 0.8.1 three days after that migration, unless a player seated
+// in that game has turned sharing off); paged by `offset`, between `since` and `until` (unix seconds); "more" says there
+// is another page. Without a scope: what it always was.
 // Without a sign-in an empty list, not an error.
 async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
     if token_of(&headers).is_none() {
@@ -610,11 +618,58 @@ async fn replays(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Quer
     let me = auth(&app, &headers)?;
     let limit = q.get("limit").and_then(|s| s.parse::<i64>().ok()).unwrap_or(50).clamp(1, 500);
     let s = |k: &str| clean(q.get(k).map(String::as_str).unwrap_or(""), 80);
-    let days = q.get("days").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let num = |k: &str| q.get(k).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let days = num("days");
     let min = q.get("min_minutes").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let (qs, ps, ms) = (s("q"), s("player"), s("map"));
+    let f = crate::records::ReplayFilter {
+        q: &qs, player: &ps, map: &ms, days, min_minutes: min, limit: limit + 1, offset: num("offset").clamp(0, 1_000_000),
+        online: q.get("scope").map_or(false, |v| v == "online"), since: num("since"), until: num("until"),
+    };
     let db = app.db.lock().unwrap();
     let viewer = if db.is_admin(me.id) { None } else { Some(me.id) };
-    Ok(Json(json!({ "replays": db.search_replays(viewer, &s("q"), &s("player"), &s("map"), days, min, limit) })))
+    let mut list = db.search_replays_page(viewer, &f, crate::db::now());
+    let more = list.len() as i64 > limit;
+    list.truncate(limit as usize);
+    Ok(Json(json!({ "replays": list, "more": more })))
+}
+
+/// (0.8.1) Calls an account may make in ten minutes at most, counted under `key` (the sign-in limit's way)
+pub fn too_many(app: &App, key: &str, most: usize) -> bool {
+    let mut tries = app.tries.lock().unwrap();
+    let now = Instant::now();
+    tries.retain(|_, v: &mut Vec<Instant>| {
+        v.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+        !v.is_empty()
+    });
+    let v = tries.entry(key.to_string()).or_default();
+    v.push(now);
+    v.len() > most
+}
+
+// (0.8.1) The account's own settings: for now whether its online games' replays are shared with everyone (and watched
+// live by everyone). On by default; off keeps them to the game's own players.
+async fn my_settings(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+    let user = auth(&app, &headers)?;
+    if too_many(&app, &format!("settings-get:{}", user.id), 120) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
+    }
+    let on = app.db.lock().unwrap().share_replays(user.id);
+    Ok(Json(json!({ "share_replays": on })))
+}
+
+#[derive(Deserialize)]
+struct MySettings {
+    share_replays: bool,
+}
+
+async fn set_my_settings(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<MySettings>) -> Res {
+    let user = auth(&app, &headers)?;
+    if too_many(&app, &format!("settings-set:{}", user.id), 20) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
+    }
+    app.db.lock().unwrap().set_share_replays(user.id, b.share_replays);
+    Ok(Json(json!({ "share_replays": b.share_replays })))
 }
 
 async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
@@ -691,7 +746,8 @@ async fn replay_file(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
     // (0.7.3) a replay the caller may not see is answered as one that isn't there
     let r = {
         let db = app.db.lock().unwrap();
-        if !(db.is_admin(me.id) || db.may_see_replay(id, me.id)) {
+        // (0.8.1) or one that is public
+        if !(db.is_admin(me.id) || db.can_take_replay(id, me.id)) {
             return Err(ApiError(StatusCode::NOT_FOUND, "No such replay.".into()));
         }
         db.replay(id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "No such replay.".into()))?

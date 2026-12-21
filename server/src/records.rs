@@ -128,6 +128,37 @@ CREATE TABLE IF NOT EXISTS vault_counters (
 );
 ";
 
+/// (0.8.1) How long after the 0.8.1 migration the online games' replays already stored become public: three days
+pub const PUBLIC_AFTER: i64 = 72 * 3600;
+
+/// (0.8.1) What a search asks of the replay vault (api.rs `GET /api/v1/replays`)
+#[derive(Default)]
+pub struct ReplayFilter<'a> {
+    pub q: &'a str,
+    pub player: &'a str,
+    pub map: &'a str,
+    pub days: i64,
+    pub min_minutes: f64,
+    pub limit: i64,
+    pub offset: i64,
+    pub online: bool,
+    pub since: i64,
+    pub until: i64,
+}
+
+/// (0.8.1) SQL: replay `r` is public at the time `now_param` (a bound parameter): an online game's, from its public_from,
+/// the game recorded with its seated accounts, and none of those accounts has turned sharing off. A game with no seated
+/// account recorded is not public.
+pub fn public_sql(now_param: &str) -> String {
+    format!(
+        "(r.game IS NOT NULL AND r.public_from IS NOT NULL AND r.public_from <= {now}
+          AND EXISTS (SELECT 1 FROM games pg JOIN game_armies px ON px.game_id = pg.id WHERE pg.game = r.game AND px.user_id IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM games pg JOIN game_armies px ON px.game_id = pg.id JOIN users pu ON pu.id = px.user_id
+                          WHERE pg.game = r.game AND pu.share_replays = 0))",
+        now = now_param
+    )
+}
+
 fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     let mut st = match conn.prepare(&format!("PRAGMA table_info({})", table)) {
         Ok(s) => s,
@@ -154,6 +185,18 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     add("users", "rated", "INTEGER NOT NULL DEFAULT 0")?;
     add("users", "last_seen", "INTEGER NOT NULL DEFAULT 0")?;
     add("replays", "beats", "INTEGER NOT NULL DEFAULT 0")?;
+    // (0.8.1) an account's choice to share its online games' replays (and live watching) with every signed-in player
+    add("users", "share_replays", "INTEGER NOT NULL DEFAULT 1")?;
+    // (0.8.1) when an online game's replay becomes public (NULL: never: a hand upload, a survival run). The replays
+    // already stored become public PUBLIC_AFTER after this migration; new ones from their upload (db.rs add_replay).
+    // One transaction, so a start cut off in the middle does it all again.
+    if !has_column(conn, "replays", "public_from") {
+        conn.execute_batch(&format!(
+            "BEGIN; ALTER TABLE replays ADD COLUMN public_from INTEGER; UPDATE replays SET public_from = {} WHERE game IS NOT NULL; COMMIT;",
+            now() + PUBLIC_AFTER
+        ))
+        .map_err(|e| format!("cannot add replays.public_from: {}", e))?;
+    }
     add("users", "reset_hash", "TEXT NOT NULL DEFAULT ''")?;
     add("users", "reset_until", "INTEGER NOT NULL DEFAULT 0")?;
     conn.execute_batch(SCHEMA).map_err(|e| format!("cannot set up the tables: {}", e))?;
@@ -534,6 +577,7 @@ impl Db {
 
     /// (0.7.3) Whether `viewer` may see a replay of the vault: its uploader, a player it was shared with at upload (an
     /// online game's seated accounts), or a player of the online game it is. Admins see every replay (the caller asks).
+    /// This is the private right; `replay_public` is the one every signed-in player has (0.8.1).
     pub fn may_see_replay(&self, replay_id: i64, viewer: i64) -> bool {
         self.conn
             .query_row(
@@ -545,6 +589,38 @@ impl Db {
             )
             .unwrap_or(0)
             > 0
+    }
+
+    /// (0.8.1) Whether a replay is public now: an online game's, past its public_from, and none of the accounts seated in
+    /// that game has turned sharing off. Worked out at each read, so a later opt-out (or opt-in) counts for earlier games.
+    pub fn replay_public(&self, replay_id: i64) -> bool {
+        self.replay_public_at(replay_id, now())
+    }
+
+    pub fn replay_public_at(&self, replay_id: i64, at: i64) -> bool {
+        self.conn
+            .query_row(&format!("SELECT COUNT(*) FROM replays r WHERE r.id = ?1 AND {}", public_sql("?2")), params![replay_id, at], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// (0.8.1) Whether `viewer` may take a replay: the private right, or public
+    pub fn can_take_replay(&self, replay_id: i64, viewer: i64) -> bool {
+        self.may_see_replay(replay_id, viewer) || self.replay_public(replay_id)
+    }
+
+    /// (0.8.1) An account's sharing choice (default: on)
+    pub fn share_replays(&self, user_id: i64) -> bool {
+        self.conn.query_row("SELECT share_replays FROM users WHERE id = ?1", params![user_id], |r| r.get::<_, i64>(0)).map(|v| v != 0).unwrap_or(true)
+    }
+
+    pub fn set_share_replays(&self, user_id: i64, on: bool) {
+        let _ = self.conn.execute("UPDATE users SET share_replays = ?1 WHERE id = ?2", params![on as i64, user_id]);
+    }
+
+    /// (0.8.1) Whether any of these accounts has sharing off (live watching: the game's seated players)
+    pub fn any_not_sharing(&self, users: &[i64]) -> bool {
+        users.iter().any(|u| !self.share_replays(*u))
     }
 
     /// (0.7.3) The players a replay is shared with besides its uploader (an online game's seated accounts)
@@ -589,32 +665,48 @@ impl Db {
     /// (0.7.3) `viewer`: only the replays that player may see (may_see_replay); None (an admin) every replay.
     #[allow(clippy::too_many_arguments)]
     pub fn search_replays(&self, viewer: Option<i64>, q: &str, player: &str, map: &str, days: i64, min_minutes: f64, limit: i64) -> Vec<Value> {
+        self.search_replays_page(viewer, &ReplayFilter { q, player, map, days, min_minutes, limit, ..ReplayFilter::default() }, now())
+    }
+
+    /// (0.8.1) The same, paged and with the public online games: `f.online` asks for the online games' replays only, the
+    /// viewer's own and the public ones (an admin: every one); `since` and `until` (unix seconds, 0: none) bound the
+    /// time a replay was made; `offset` skips that many. Each row says whether it is the viewer's own ("mine") and
+    /// whether it is public ("public"). `at`: the time it is asked at.
+    pub fn search_replays_page(&self, viewer: Option<i64>, f: &ReplayFilter, at: i64) -> Vec<Value> {
         let like = |s: &str| format!("%{}%", like_escaped(s.trim()));
-        let mut st = self
-            .conn
-            .prepare(
-                "SELECT r.id, r.title, r.map, r.players, u.name, r.size, r.created, r.beats, r.game, g.id, g.rated, g.status
-                 FROM replays r JOIN users u ON u.id = r.user_id LEFT JOIN games g ON g.game = r.game
-                 WHERE (?1 = '%%' OR r.title LIKE ?1 ESCAPE '\\' OR r.players LIKE ?1 ESCAPE '\\' OR r.map LIKE ?1 ESCAPE '\\')
-                   AND (?2 = '%%' OR (',' || r.players || ',') LIKE ?2 ESCAPE '\\' OR r.title LIKE ?2 ESCAPE '\\')
-                   AND (?3 = '%%' OR r.map LIKE ?3 ESCAPE '\\')
-                   AND (?4 <= 0 OR r.created > ?5)
-                   AND r.beats >= ?6
-                   AND (?8 = 0 OR r.user_id = ?8
+        let mine = "(r.user_id = ?8
                         OR EXISTS (SELECT 1 FROM replay_access a WHERE a.replay_id = r.id AND a.user_id = ?8)
-                        OR (r.game IS NOT NULL AND EXISTS (SELECT 1 FROM games g2 JOIN game_armies x ON x.game_id = g2.id WHERE g2.game = r.game AND x.user_id = ?8)))
-                 ORDER BY r.id DESC LIMIT ?7",
-            )
-            .unwrap();
-        let since = now() - days * 86400;
-        let min_beats = (min_minutes * 600.0) as i64;
-        st.query_map(params![like(q), like(player), like(map), days, since, min_beats, limit, viewer.unwrap_or(0)], |r| {
-            let beats: i64 = r.get(7)?;
-            Ok(json!({ "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "map": r.get::<_, String>(2)?, "players": r.get::<_, String>(3)?,
-                       "uploader": r.get::<_, String>(4)?, "size": r.get::<_, i64>(5)?, "created": r.get::<_, i64>(6)?, "beats": beats,
-                       "minutes": (beats as f64 / 60.0).round() / 10.0, "game": r.get::<_, Option<i64>>(9)?, "rated": r.get::<_, Option<i64>>(10)?.map(|x| x != 0),
-                       "status": r.get::<_, Option<String>>(11)? }))
-        })
+                        OR (r.game IS NOT NULL AND EXISTS (SELECT 1 FROM games g2 JOIN game_armies x ON x.game_id = g2.id WHERE g2.game = r.game AND x.user_id = ?8)))";
+        let public = public_sql("?9");
+        let order = if f.online { "r.created DESC, r.id DESC" } else { "r.id DESC" };
+        let sql = format!(
+            "SELECT r.id, r.title, r.map, r.players, u.name, r.size, r.created, r.beats, r.game, g.id, g.rated, g.status, ({mine}) AS mine, ({public}) AS public
+             FROM replays r JOIN users u ON u.id = r.user_id LEFT JOIN games g ON g.game = r.game
+             WHERE (?1 = '%%' OR r.title LIKE ?1 ESCAPE '\\' OR r.players LIKE ?1 ESCAPE '\\' OR r.map LIKE ?1 ESCAPE '\\')
+               AND (?2 = '%%' OR (',' || r.players || ',') LIKE ?2 ESCAPE '\\' OR r.title LIKE ?2 ESCAPE '\\')
+               AND (?3 = '%%' OR r.map LIKE ?3 ESCAPE '\\')
+               AND (?4 <= 0 OR r.created > ?5)
+               AND r.beats >= ?6
+               AND (?11 = 0 OR r.game IS NOT NULL)
+               AND (?12 <= 0 OR r.created >= ?12)
+               AND (?13 <= 0 OR r.created < ?13)
+               AND (?8 = 0 OR {mine} OR (?11 = 1 AND {public}))
+             ORDER BY {order} LIMIT ?7 OFFSET ?10",
+            mine = mine, public = public, order = order
+        );
+        let mut st = self.conn.prepare(&sql).unwrap();
+        let since = at - f.days * 86400;
+        let min_beats = (f.min_minutes * 600.0) as i64;
+        st.query_map(
+            params![like(f.q), like(f.player), like(f.map), f.days, since, min_beats, f.limit, viewer.unwrap_or(0), at, f.offset.max(0), f.online as i64, f.since, f.until],
+            |r| {
+                let beats: i64 = r.get(7)?;
+                Ok(json!({ "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "map": r.get::<_, String>(2)?, "players": r.get::<_, String>(3)?,
+                           "uploader": r.get::<_, String>(4)?, "size": r.get::<_, i64>(5)?, "created": r.get::<_, i64>(6)?, "beats": beats,
+                           "minutes": (beats as f64 / 60.0).round() / 10.0, "game": r.get::<_, Option<i64>>(9)?, "rated": r.get::<_, Option<i64>>(10)?.map(|x| x != 0),
+                           "status": r.get::<_, Option<String>>(11)?, "mine": viewer.is_some() && r.get::<_, i64>(12)? != 0, "public": r.get::<_, i64>(13)? != 0 }))
+            },
+        )
         .unwrap()
         .filter_map(Result::ok)
         .collect()

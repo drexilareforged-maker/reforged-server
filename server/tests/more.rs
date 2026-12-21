@@ -220,7 +220,7 @@ fn ratings_history_live_vault_moderation() {
         assert_eq!(call("GET", &api(&format!("/api/v1/replays{}", q)), Some(&dave), None).1["replays"].as_array().unwrap().len(), 0, "a stranger, {}", q);
     }
     let rid = up["id"].as_i64().unwrap();
-    assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", rid)), Some(&dave), None).0, 404, "a stranger gets no file");
+    assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", rid)), Some(&dave), None).0, 200, "(0.8.1) an online game's replay is public: a stranger gets the file");
     assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", rid)), Some(&bob), None).0, 200, "a player of the game does");
     assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/file", rid)), Some(&carol), None).0, 200, "an admin does");
     assert_eq!(call("GET", &api("/api/v1/replays"), Some(&carol), None).1["replays"].as_array().unwrap().len(), 1, "an admin sees every replay");
