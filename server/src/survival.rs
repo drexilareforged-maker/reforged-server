@@ -238,7 +238,29 @@ pub fn check_replay(body: &[u8], seed: i64, seconds: i64) -> Result<(String, i64
     if seconds > beats / 10 + 5 {
         return Err("That replay is shorter than the time you claim.".into());
     }
+    // (a Ranked run cannot be paused: the game refuses every way of asking, so the replay's command stream holds no pause request.
+    // Game builds before ui-81 let a Ranked run pause; a run of theirs that did is refused here, one that never did is counted.)
+    if pause_requests(body, h.stream_offset) > 0 {
+        return Err("That run was paused. A Ranked Reforged Survival run can't be paused.".into());
+    }
     Ok((folder, beats))
+}
+
+/// How many times the replay's command stream asks for a pause (message 4, RequestPause; a message is its type, its length as 16 bits
+/// including these three bytes, its payload: the same walk as sc64_replay::stream, which counts only the beats).
+fn pause_requests(data: &[u8], from: usize) -> u32 {
+    let (mut p, mut n) = (from, 0u32);
+    while p + 3 <= data.len() {
+        let len = (data[p + 1] as usize | (data[p + 2] as usize) << 8).max(3);
+        if p + len > data.len() {
+            break;
+        }
+        if data[p] == 4 {
+            n += 1;
+        }
+        p += len;
+    }
+    n
 }
 
 async fn submit(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {

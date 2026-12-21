@@ -284,6 +284,32 @@ fn a_sim_mod_in_the_replay_refuses_the_run_and_a_ui_mod_does_not() {
 }
 
 #[test]
+fn a_run_that_paused_is_refused_and_one_that_never_did_is_counted() {
+    let s = start("pause");
+    let t = users(&s, &["Alice"]);
+    let (_, seed) = week_seed(&s, &t[0]);
+    let q = format!("mode=ranked&seed={}&rounds=0&seconds=100&score=10", seed);
+    let run = |nonce: u32| replay(&R { map: "reforged_survival_crater.v0001", on: "on", mode: "ranked", seed, cheats: false, beats: 1100, nonce, extra: None });
+    // a pause request (message 4, no payload) in the middle of the stream, and one at its very end
+    let mut paused = run(41);
+    let at = paused.len() - 7 * 500;
+    paused.splice(at..at, [4u8, 3, 0]);
+    let (st, e) = send(&s, &t[0], &q, &paused);
+    assert!(st == 400 && e["error"].as_str().unwrap() == "That run was paused. A Ranked Reforged Survival run can't be paused.", "{} {}", st, e);
+    let mut late = run(42);
+    late.extend_from_slice(&[4, 3, 0]);
+    let (st, e) = send(&s, &t[0], &q, &late);
+    assert!(st == 400 && e["error"].as_str().unwrap().contains("was paused"), "{} {}", st, e);
+    // a resume or a single step alone (messages 5 and 6) is not a pause request; a half message at the end is left out
+    let mut other = run(43);
+    other.extend_from_slice(&[5, 3, 0, 6, 3, 0, 4, 9, 0, 1]);
+    let (st, ok) = send(&s, &t[0], &q, &other);
+    assert_eq!(st, 200, "{}", ok);
+    // nothing was kept of the two that paused
+    assert_eq!(call("GET", &format!("{}/api/v1/replays", s.base), Some(&t[0]), None).1["replays"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn the_boards_rank_rounds_then_shorter_time_then_score() {
     let s = start("boards");
     let t = users(&s, &["Alice", "Bob", "Carol", "Dave", "Erin"]);
