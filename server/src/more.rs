@@ -24,6 +24,8 @@
 //   POST /api/v1/admin/mute {name, hours}  POST /api/v1/admin/ban {name, days, reason}   POST /api/v1/admin/unban {name}
 //   POST /api/v1/admin/notice {text, minutes} or {clear: true}   the notice before maintenance, to everyone
 //   POST /api/v1/admin/maps/{id} {status: approved|rejected|pending, review}
+//   GET  /api/v1/admin/launch-stats[?days=N]   (0.8.2) how online starts ended: counts by class, the archives named, the
+//        game builds and launcher versions in them (launchlog.rs; N days back, 30 unless said, 0 for all)
 use crate::api::{auth, bad, clean, ApiError, Res};
 use crate::db::now;
 use crate::records::Army;
@@ -59,6 +61,7 @@ pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
         //  and hands a player's report, {name, reason}, to report_player below)
         .route("/api/v1/admin/reports", get(admin_reports))
         .route("/api/v1/admin/reports/{id}/done", post(admin_report_done))
+        .route("/api/v1/admin/launch-stats", get(admin_launch_stats))
         .route("/api/v1/admin/mute", post(admin_mute))
         .route("/api/v1/admin/ban", post(admin_ban))
         .route("/api/v1/admin/unban", post(admin_unban))
@@ -509,6 +512,15 @@ pub(crate) fn admin(app: &App, headers: &HeaderMap) -> Result<crate::db::User, A
 async fn admin_reports(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
     admin(&app, &headers)?;
     Ok(Json(json!({ "reports": app.db.lock().unwrap().reports(q.get("all").map_or(false, |v| v == "1")) })))
+}
+
+async fn admin_launch_stats(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
+    admin(&app, &headers)?;
+    let days: i64 = q.get("days").and_then(|d| d.parse().ok()).unwrap_or(30).clamp(0, 3650);
+    let since = if days == 0 { 0 } else { now() - days * 86_400 };
+    let mut v = crate::launchlog::stats(&app.data.join(crate::launchlog::FILE), since);
+    v["days"] = json!(days);
+    Ok(Json(v))
 }
 
 async fn admin_report_done(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Res {

@@ -8,6 +8,7 @@ pub mod db;
 pub mod downloads;
 pub mod games;
 pub mod guard;
+pub mod launchlog;
 pub mod live;
 pub mod lobby;
 pub mod more;
@@ -122,7 +123,10 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
     }
     let relay_socket = Arc::new(tokio::net::UdpSocket::bind(cfg.relay).await.map_err(|e| format!("the relay's port {}: {}", cfg.relay, e))?);
     let relay_addr = relay_socket.local_addr().map_err(|e| e.to_string())?;
-    let lobbies = Arc::new(Mutex::new(lobby::Lobbies::default()));
+    let mut lobbies = lobby::Lobbies::default();
+    // (0.8.2) how online starts end, one anonymous line each (launchlog.rs)
+    lobbies.launch_log.path = Some(cfg.data.join(launchlog::FILE));
+    let lobbies = Arc::new(Mutex::new(lobbies));
     let stats = Arc::new(Mutex::new(relay::Stats::default()));
     let mut live = live::Live::default();
     if let Some(d) = cfg.live_delay {

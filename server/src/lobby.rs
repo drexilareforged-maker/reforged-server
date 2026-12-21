@@ -10,6 +10,7 @@
 //     cancels the start, and everyone is back in the lobby.
 // A launcher of one kind can't join a lobby of the other: it is told to update.
 use crate::db::{random_code, User};
+use crate::launchlog::{self, LaunchEnd, LaunchLog};
 use crate::setup::{Kind, Setup};
 use rand::Rng;
 use serde_json::{json, Value};
@@ -45,6 +46,9 @@ pub struct Member {
     /// (server 0.7.9) What its launcher says this PC lacks for the lobby: the map and the sim mods (by name), and how it
     /// is getting them ("vault", "host", or not at all); shown to everyone, so the lobby says WHO is missing what
     pub need: Option<Need>,
+    /// (server 0.8.2) Its launcher's version, as its launcher says it with its ping and PC speed ({ "stats": { "launcher" } },
+    /// once after it enters a lobby; "" from an older launcher)
+    pub launcher: String,
 }
 
 /// What a member lacks (from its launcher's { "need": { map, mods, how, pct } }); all of it bounded
@@ -87,7 +91,7 @@ impl Need {
 
 impl Member {
     fn new(user: User, ticket: [u8; 16], version: String) -> Member {
-        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None }
+        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None, launcher: String::new() }
     }
 }
 
@@ -134,6 +138,10 @@ pub struct Lobby {
     pub queue: bool,
     /// (server 0.5.0) The map and mods its members lack, as the host's launcher sent them: (kind, name) -> the zip
     pub files: HashMap<(String, String), std::sync::Arc<Vec<u8>>>,
+    /// (server 0.8.2) The start under way (from the host's Launch): when it began, and each member's (game build, launcher
+    /// version) then. None once it has ended in a line of launch-stats.log (launchlog.rs), so a start is told once.
+    pub start_at: Option<Instant>,
+    pub start_info: Vec<(String, String)>,
 }
 
 /// (U1, 2026-12-11) The lobby option "Observers" (key LobbyObservers, the launcher's data.js; a lobby's own, never in the
@@ -299,6 +307,15 @@ impl Lobby {
     pub fn member(&self, user_id: i64) -> Option<&Member> {
         self.members.iter().find(|m| m.user.id == user_id)
     }
+
+    /// (0.8.2) The start under way ends: its line for launch-stats.log, once (None when no start was under way or its
+    /// line was made already)
+    fn end_start(&mut self, class: &'static str, archives: Vec<String>, more: u32) -> Option<LaunchEnd> {
+        let at = self.start_at.take()?;
+        let games = launchlog::distinct(self.start_info.iter().map(|(g, _)| g.as_str()));
+        let launchers = launchlog::distinct(self.start_info.iter().map(|(_, l)| l.as_str()));
+        Some(LaunchEnd { class, archives, more, games, launchers, players: self.launch_members.len(), secs: at.elapsed().as_secs() })
+    }
 }
 
 #[derive(Default)]
@@ -310,6 +327,8 @@ pub struct Lobbies {
     /// (U1, 2026-12-11) (lobby, member) the host sent away lately -> the host's reason (maybe none) and when: the next
     /// time that member's launcher asks for the lobby's events it is told why (api.rs events). Kept 5 minutes.
     pub kicked: HashMap<(u64, i64), (String, Instant)>,
+    /// (0.8.2) Where the ends of starts are written (launchlog.rs)
+    pub launch_log: LaunchLog,
 }
 
 pub struct NewLobby {
@@ -391,6 +410,8 @@ impl Lobbies {
             save_file: None,
             queue: false,
             files: HashMap::new(),
+            start_at: None,
+            start_info: Vec::new(),
         };
         lobby.push("joined", Some(host));
         self.map.insert(id, lobby);
@@ -459,10 +480,11 @@ impl Lobbies {
     /// the players still in it (the relay carries their game on), and closes with the last of them. A player who
     /// leaves while the games start (a launcher's lobby) cancels the start.
     pub fn leave(&mut self, id: u64, user_id: i64) {
-        self.leave_saying(id, user_id, "left");
+        self.leave_saying(id, user_id, "left", false);
     }
 
-    fn leave_saying(&mut self, id: u64, user_id: i64, kind: &str) {
+    /// (0.8.2) `lost`: its launcher went silent (sweep), not a leaving: the line of a start it cancels says "timeout"
+    fn leave_saying(&mut self, id: u64, user_id: i64, kind: &str, lost: bool) {
         let Some(l) = self.map.get_mut(&id) else { return };
         let Some(at) = l.members.iter().position(|m| m.user.id == user_id) else { return };
         let m = l.members.remove(at);
@@ -474,12 +496,18 @@ impl Lobbies {
         }
         let name = m.user.name.clone();
         l.push(kind, Some(m.user));
+        let mut ended = None;
         if l.starting && !l.in_game && user_id != l.host {
             l.starting = false;
             l.unready_all();
             l.push_text("cancelled", None, Some(format!("{} left, so the game didn't start.", name)));
+            ended = l.end_start(if lost { "timeout" } else { "player left" }, Vec::new(), 0);
         }
-        if (user_id == l.host && !l.in_game) || l.members.is_empty() {
+        let closes = (user_id == l.host && !l.in_game) || l.members.is_empty();
+        if let Some(e) = ended {
+            self.launch_log.write(&e);
+        }
+        if closes {
             self.close(id);
         }
     }
@@ -521,6 +549,9 @@ impl Lobbies {
             let first = m.ping.is_none() && m.cpu.is_none();
             m.ping = stats.get("ping").and_then(Value::as_u64).map(|x| x.min(10_000) as u32).or(m.ping);
             m.cpu = stats.get("cpu").and_then(Value::as_u64).map(|x| x.min(1_000_000) as u32).or(m.cpu);
+            if let Some(v) = stats.get("launcher").and_then(Value::as_str) {
+                m.launcher = launchlog::word(v);
+            }
             if first {
                 let user = m.user.clone();
                 l.push("stats", Some(user));
@@ -592,6 +623,8 @@ impl Lobbies {
         }
         l.starting = true;
         l.launch_members = l.members.iter().map(|m| m.user.clone()).collect();
+        l.start_at = Some(Instant::now());
+        l.start_info = l.members.iter().map(|m| (m.version.clone(), m.launcher.clone())).collect();
         l.push("launch", None);
         Ok(())
     }
@@ -628,7 +661,13 @@ impl Lobbies {
         l.starting = false;
         l.unready_all();
         let why: String = why.chars().filter(|c| !c.is_control()).take(CHAT_LEN).collect();
+        // (0.8.2) the reason's class and the archives it names go to launch-stats.log; its text (it names players) does not
+        let (class, archives, more) = launchlog::classify(&why);
+        let ended = l.end_start(class, archives, more);
         l.push_text("cancelled", Some(who), Some(if why.trim().is_empty() { "The game couldn't start.".into() } else { why }));
+        if let Some(e) = ended {
+            self.launch_log.write(&e);
+        }
         Ok(())
     }
 
@@ -647,7 +686,7 @@ impl Lobbies {
         }
         let reason: String = reason.chars().filter(|c| !c.is_control()).take(KICK_REASON_LEN).collect::<String>().trim().to_string();
         self.kicked.insert((id, user_id), (reason, Instant::now()));
-        self.leave_saying(id, user_id, "kicked");
+        self.leave_saying(id, user_id, "kicked", false);
         Ok(())
     }
 
@@ -673,12 +712,20 @@ impl Lobbies {
             self.tickets.remove(&m.ticket);
         }
         l.push("closed", None);
+        // (0.8.2) closed while the games were starting
+        let ended = l.end_start("lobby closed", Vec::new(), 0);
+        if let Some(e) = ended {
+            self.launch_log.write(&e);
+        }
     }
 
     /// The host's game started the battle: the lobby leaves the list, and nobody more may join.
     pub fn launched(&mut self, id: u64) {
+        let mut ended = None;
         if let Some(l) = self.map.get_mut(&id) {
             if !l.in_game {
+                // (0.8.2) the start's line, with the players who began it (the members now may be fewer)
+                ended = l.end_start("ok", Vec::new(), 0);
                 l.in_game = true;
                 l.launched_at = Some(Instant::now());
                 l.starting = false;
@@ -686,7 +733,11 @@ impl Lobbies {
                 l.push("launched", None);
             }
         }
+        if let Some(e) = ended {
+            self.launch_log.write(&e);
+        }
     }
+
 
     /// A member was heard from.
     pub fn seen(&mut self, id: u64, user_id: i64) {
@@ -707,7 +758,14 @@ impl Lobbies {
             }
         }
         for (id, user) in gone {
-            self.leave(id, user);
+            self.leave_saying(id, user, "left", true);
+        }
+        // (0.8.2) a start still going after launchlog::START_TIMEOUT is counted once, as a timeout, and left to go on
+        let slow: Vec<u64> = self.map.values().filter(|l| l.starting && !l.in_game && l.start_at.map_or(false, |t| now.duration_since(t) > launchlog::START_TIMEOUT)).map(|l| l.id).collect();
+        for id in slow {
+            if let Some(e) = self.map.get_mut(&id).and_then(|l| l.end_start("timeout", Vec::new(), 0)) {
+                self.launch_log.write(&e);
+            }
         }
         self.kicked.retain(|_, (_, at)| now.duration_since(*at) < KICK_KEPT);
         // (a closed lobby is kept a minute, so that its players' launchers hear it closed)
@@ -783,5 +841,49 @@ impl Lobbies {
     /// (0.5.0) Whether `user_id` was in the battle `game` (under way, or just ended) when it began.
     pub fn was_in_game(&self, game: &str, user_id: i64) -> bool {
         self.map.values().any(|l| l.game == game && l.launch_members.iter().any(|u| u.id == user_id))
+    }
+}
+
+#[cfg(test)]
+mod launch_end_tests {
+    use super::*;
+
+    fn lobby_starting() -> (Lobbies, u64) {
+        let mut ls = Lobbies::default();
+        let u = |id: i64, name: &str| User { id, name: name.into() };
+        let new = NewLobby { name: "t".into(), map: "SCMP_009".into(), locked: false, max_players: 2, version: "ui-75".into(), mode: MODE_LAUNCHER, setup: None, faction: 1, resume: None };
+        let (id, _) = ls.create(u(1, "Host"), new);
+        ls.join(id, u(2, "Guest"), MODE_LAUNCHER, "ui-75", 2).unwrap();
+        let l = ls.map.get_mut(&id).unwrap();
+        l.starting = true;
+        l.start_at = Some(Instant::now());
+        l.start_info = vec![("ui-75".into(), "0.23.2".into()), ("ui-75".into(), "".into())];
+        l.launch_members = l.members.iter().map(|m| m.user.clone()).collect();
+        (ls, id)
+    }
+
+    #[test]
+    fn a_start_that_goes_on_too_long_is_counted_once_as_a_timeout() {
+        let (mut ls, id) = lobby_starting();
+        ls.sweep();
+        assert!(ls.launch_log.recent.is_empty());
+        ls.map.get_mut(&id).unwrap().start_at = Some(Instant::now() - launchlog::START_TIMEOUT - Duration::from_secs(1));
+        ls.sweep();
+        ls.sweep();
+        assert_eq!(ls.launch_log.recent.len(), 1, "{:?}", ls.launch_log.recent);
+        assert!(ls.launch_log.recent[0].contains(" class=timeout game=ui-75 launcher=0.23.2,? players=2 secs=301"), "{}", ls.launch_log.recent[0]);
+        // the start was left to go on: its end later is not counted again
+        ls.launched(id);
+        assert_eq!(ls.launch_log.recent.len(), 1);
+    }
+
+    #[test]
+    fn a_launcher_gone_silent_during_a_start_is_a_timeout_not_a_leaving() {
+        let (mut ls, id) = lobby_starting();
+        ls.map.get_mut(&id).unwrap().member_mut(2).unwrap().last_seen = Instant::now() - MEMBER_TIMEOUT - Duration::from_secs(5);
+        ls.sweep();
+        assert_eq!(ls.launch_log.recent.len(), 1, "{:?}", ls.launch_log.recent);
+        assert!(ls.launch_log.recent[0].contains(" class=timeout "), "{}", ls.launch_log.recent[0]);
+        assert!(!ls.map.get(&id).unwrap().starting);
     }
 }

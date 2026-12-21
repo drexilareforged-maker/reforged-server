@@ -11,6 +11,7 @@
 //   sc64-server maps [--all]  /  approve-map <id> / reject-map <id> [--note TEXT]   the map vault's waiting maps
 //   sc64-server notice <text> [--minutes N]  /  notice --clear         the notice before maintenance, to everyone
 //   sc64-server games [--limit N]                                      the newest online games and their results
+//   sc64-server launch-stats [--days N]                                (0.8.2) how online starts ended: counts by class (30 days unless said, 0 = all)
 //   sc64-server reset-code <name>                                      a one-time code (a day) the player sets a new password with
 //   sc64-server crashes  /  crash <id>                                 players' crash reports, and one report's log
 //   sc64-server keygen <key file>       a new update-signing key (keep it on your own PC); prints its public half
@@ -29,7 +30,7 @@ fn usage() -> ! {
         "usage: sc64-server serve [--data DIR] [--http ADDR] [--relay ADDR] [--plain] [--live-delay SECONDS] [--per-address N]\n       \
          sc64-server invite [COUNT] [--note TEXT] | invites | users | ban NAME [--days N] [--reason T] | unban NAME   [--data DIR]\n       \
          sc64-server mute NAME [--hours N] | unmute NAME | admin NAME on|off | reports [--all] | report-done ID   [--data DIR]\n       \
-         sc64-server maps [--all] | approve-map ID | reject-map ID [--note T] | notice TEXT [--minutes N] | notice --clear | games   [--data DIR]\n       \
+         sc64-server maps [--all] | approve-map ID | reject-map ID [--note T] | notice TEXT [--minutes N] | notice --clear | games | launch-stats [--days N]   [--data DIR]\n       \
          sc64-server signup open|invite | vault-uploads on|off | shared-files approved|open | approve-mod ZIP|HASH [--name T] | mod-requests | bad-names   [--data DIR]
                 sc64-server keygen KEYFILE | sign KEYFILE launcher|game VERSION FILE [--notes TEXT]
                 sc64-server sign-mod KEYFILE ZIP --folder F --uid U --version V --url URL --content HASH --unpacked N"
@@ -314,6 +315,12 @@ fn main() {
                          g["status"].as_str().unwrap_or(""), if g["rated"] == true { "rated" } else { "unrated" },
                          if g["why"].as_str().unwrap_or("").is_empty() { String::new() } else { format!(" ({})", g["why"].as_str().unwrap_or("")) }, armies.join(", "));
             }
+        }
+        "launch-stats" => {
+            let days: i64 = opt("--days").and_then(|s| s.parse().ok()).unwrap_or(30).clamp(0, 3650);
+            let since = if days == 0 { 0 } else { sc64_server::db::now() - days * 86_400 };
+            let v = sc64_server::launchlog::stats(&data.join(sc64_server::launchlog::FILE), since);
+            print!("{}", sc64_server::launchlog::report(&v));
         }
         "keygen" => {
             let path = PathBuf::from(words.get(1).unwrap_or_else(|| usage()));
