@@ -341,7 +341,7 @@ fn the_boards_rank_rounds_then_shorter_time_then_score() {
     // nothing personal: an entry holds only these fields
     let mut keys: Vec<&String> = e0.as_object().unwrap().keys().collect();
     keys.sort();
-    assert_eq!(keys, vec!["build", "created", "name", "rank", "replay", "rounds", "run", "score", "seconds", "week"], "no address, no id of the account");
+    assert_eq!(keys, vec!["build", "check", "created", "name", "rank", "replay", "rounds", "run", "score", "seconds", "verified", "week"], "no address, no id of the account");
     assert_eq!(b["mine"]["name"].as_str(), Some("Alice"));
     assert_eq!(b["mine"]["rank"].as_i64(), Some(4));
     // the limit, and the caller's own place beyond it
@@ -425,4 +425,116 @@ fn the_limits_answer_429() {
     }
     assert_eq!(last, 429, "the 61st read of the minute");
     assert_eq!(call("GET", &format!("{}/api/v1/survival/seed", s.base), Some(&t[0]), None).0, 200, "another account's reads are its own");
+}
+
+// --- the replay check (0.8.4): the checker is an admin; the server compares what it found with the claim ---
+
+fn made_admin(s: &Server, name: &str) {
+    assert!(sc64_server::db::Db::open(&s.data).unwrap().set_admin(name, true));
+}
+
+fn facts(seed: i64, rounds: i64, score: i64, cleared: &[(i64, i64, i64)], dead: Option<i64>, replay_seconds: i64, build: &str) -> Value {
+    json!({ "seed": seed, "mode": "ranked", "rounds": rounds, "score": score, "cleared": cleared, "dead_seconds": dead, "replay_seconds": replay_seconds, "build": build, "stable": true })
+}
+
+fn verify(s: &Server, token: &str, run: i64, facts: Value) -> (u16, Value) {
+    call("POST", &format!("{}/api/v1/survival/admin/verify", s.base), Some(token), Some(json!({ "run": run, "outcome": "played", "facts": facts, "engine": "test0001" })))
+}
+
+#[test]
+fn the_checker_verifies_a_claim_and_a_faked_one_leaves_the_board() {
+    let s = start("check");
+    let t = users(&s, &["Alice", "Bob", "Carol", "Checker"]);
+    made_admin(&s, "Checker");
+    let (_, seed) = week_seed(&s, &t[0]);
+    // three runs: Alice's honest (3 rounds), Bob's claim of 30 rounds in a game that held 3, Carol's honest one (2 rounds)
+    let a = run(&s, &t[0], seed, 3, 800, 9000, 1).1["id"].as_i64().unwrap();
+    let b = run(&s, &t[1], seed, 30, 7000, 99999, 2).1["id"].as_i64().unwrap();
+    let c = run(&s, &t[2], seed, 2, 600, 4000, 3).1["id"].as_i64().unwrap();
+    let board = |tok: &str, q: &str| call("GET", &format!("{}/api/v1/survival/board?scope=week{}", s.base, q), Some(tok), None).1;
+    // before any check: every run is on the board, unchecked (the old launchers' scores are never lost)
+    let b0 = board(&t[0], "");
+    let names: Vec<&str> = b0["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Bob", "Alice", "Carol"], "{}", b0);
+    assert!(b0["entries"].as_array().unwrap().iter().all(|e| e["verified"] == json!(false) && e["check"] == json!("pending")), "{}", b0);
+    assert_eq!(board(&t[0], "&verified=1")["entries"].as_array().unwrap().len(), 0, "nothing is checked yet");
+    // only an admin may look or say
+    assert_eq!(call("GET", &format!("{}/api/v1/survival/admin/pending", s.base), Some(&t[0]), None).0, 403);
+    assert_eq!(call("GET", &format!("{}/api/v1/survival/admin/pending", s.base), None, None).0, 401);
+    assert_eq!(verify(&s, &t[0], a, facts(seed, 3, 9000, &[(1, 300, 1620), (2, 520, 4000), (3, 760, 9000)], None, 810, "ui-76")).0, 403, "a player cannot verify even their own");
+    // the pending list: the top boards' runs (kept), best first, with the counts
+    let (st, p) = call("GET", &format!("{}/api/v1/survival/admin/pending", s.base), Some(&t[3]), None);
+    assert_eq!(st, 200, "{}", p);
+    let ids: Vec<i64> = p["runs"].as_array().unwrap().iter().map(|r| r["run"].as_i64().unwrap()).collect();
+    assert_eq!(ids, vec![b, a, c], "{}", p);
+    assert_eq!(p["counts"]["pending"].as_i64(), Some(3));
+    assert_eq!(p["runs"][0]["name"].as_str(), Some("Bob"));
+    // the replay of a pending run can be fetched by the admin (kept or not)
+    let (st, bytes) = get_status_bytes(&format!("{}/api/v1/survival/runs/{}/replay", s.base, a), &t[3]);
+    assert_eq!((st, bytes.is_empty()), (200, false));
+    // Alice: the replay shows what she says
+    let (st, v) = verify(&s, &t[3], a, facts(seed, 3, 9000, &[(1, 300, 1620), (2, 520, 4000), (3, 760, 9000)], None, 810, "ui-76"));
+    assert_eq!((st, v["status"].as_str(), v["verified"].as_bool()), (200, Some("verified"), Some(true)), "{}", v);
+    // Bob: 30 rounds claimed, the replay holds 3: refused
+    let (st, v) = verify(&s, &t[3], b, facts(seed, 3, 9000, &[(1, 300, 1620), (2, 520, 4000), (3, 760, 9000)], None, 7010, "ui-76"));
+    assert_eq!((st, v["status"].as_str()), (200, Some("rejected")), "{}", v);
+    assert!(v["note"].as_str().unwrap().contains("30 rounds"), "{}", v);
+    // Carol: not checkable (the checker's program could not play her replay): waits, stays on the board unchecked
+    let (st, v) = call("POST", &format!("{}/api/v1/survival/admin/verify", s.base), Some(&t[3]), Some(json!({ "run": c, "outcome": "failed", "note": "the program ended at once" })));
+    assert_eq!((st, v["status"].as_str()), (200, Some("unchecked")), "{}", v);
+    let (_, u) = call("GET", &format!("{}/api/v1/survival/admin/pending?state=unchecked&all=1", s.base), Some(&t[3]), None);
+    let ids: Vec<i64> = u["runs"].as_array().unwrap().iter().map(|r| r["run"].as_i64().unwrap()).collect();
+    assert_eq!(ids, vec![c], "the runs that could not be decided are listed for a person: {}", u);
+    // the board now: Bob is off it for good, Alice is checked, Carol is marked
+    let b1 = board(&t[0], "");
+    let rows: Vec<(String, String, bool)> = b1["entries"].as_array().unwrap().iter().map(|e| (e["name"].as_str().unwrap().to_string(), e["check"].as_str().unwrap().to_string(), e["verified"].as_bool().unwrap())).collect();
+    assert_eq!(rows, vec![("Alice".into(), "verified".into(), true), ("Carol".into(), "unchecked".into(), false)], "{}", b1);
+    assert_eq!(b1["total"].as_i64(), Some(2));
+    assert!(board(&t[1], "")["mine"].is_null(), "Bob has no place on the board");
+    assert_eq!(board(&t[0], "&verified=1")["entries"].as_array().unwrap().len(), 1, "only Alice is proven");
+    let all = call("GET", &format!("{}/api/v1/survival/board?scope=all", s.base), Some(&t[0]), None).1;
+    assert_eq!(all["entries"].as_array().unwrap().len(), 2, "the all-time board too: {}", all);
+    // Bob sees his run's verdict
+    let me = call("GET", &format!("{}/api/v1/survival/me", s.base), Some(&t[1]), None).1;
+    assert_eq!(me["recent"][0]["check"].as_str(), Some("rejected"), "{}", me);
+    assert!(me["best_week"].is_null(), "{}", me);
+    // the pending list shrinks, the counts say it
+    let (_, p2) = call("GET", &format!("{}/api/v1/survival/admin/pending?all=1", s.base), Some(&t[3]), None);
+    assert_eq!(p2["runs"].as_array().unwrap().len(), 0, "{}", p2);
+    assert_eq!((p2["counts"]["verified"].as_i64(), p2["counts"]["rejected"].as_i64(), p2["counts"]["unchecked"].as_i64()), (Some(1), Some(1), Some(1)));
+    // a rejected run's replay is not kept for good (it is no board's top); a person can put a run back to pending
+    let conn = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();
+    let keep: i64 = conn.query_row("SELECT keep FROM rsurv_runs WHERE id = ?1", [b], |r| r.get(0)).unwrap();
+    assert_eq!(keep, 0);
+    let (st, v) = call("POST", &format!("{}/api/v1/survival/admin/verify", s.base), Some(&t[3]), Some(json!({ "run": c, "outcome": "reset" })));
+    assert_eq!((st, v["status"].as_str()), (200, Some("pending")), "{}", v);
+    // bad calls
+    assert_eq!(call("POST", &format!("{}/api/v1/survival/admin/verify", s.base), Some(&t[3]), Some(json!({ "run": 9999, "outcome": "reset" }))).0, 404);
+    assert_eq!(call("POST", &format!("{}/api/v1/survival/admin/verify", s.base), Some(&t[3]), Some(json!({ "run": a, "outcome": "maybe" }))).0, 400);
+    assert_eq!(call("POST", &format!("{}/api/v1/survival/admin/verify", s.base), Some(&t[3]), Some(json!({ "run": a, "outcome": "played", "facts": {"seed": 1} }))).0, 400);
+}
+
+#[test]
+fn a_replay_of_another_seed_or_a_death_that_does_not_fit_is_rejected_and_a_build_difference_is_not_a_verdict() {
+    let s = start("check2");
+    let t = users(&s, &["Alice", "Bob", "Carol", "Checker"]);
+    made_admin(&s, "Checker");
+    let (_, seed) = week_seed(&s, &t[0]);
+    let a = run(&s, &t[0], seed, 1, 311, 1620, 21).1["id"].as_i64().unwrap();
+    let b = run(&s, &t[1], seed, 1, 250, 1620, 22).1["id"].as_i64().unwrap(); // says it died at 250 s
+    let c = run(&s, &t[2], seed, 9, 2000, 50000, 23).1["id"].as_i64().unwrap();
+    // the replay of Alice's run was played on another week's seed
+    let (_, v) = verify(&s, &t[3], a, facts(seed + 1, 1, 1620, &[(1, 309, 1620)], Some(311), 314, "ui-76"));
+    assert_eq!(v["status"].as_str(), Some("rejected"), "{}", v);
+    assert!(v["note"].as_str().unwrap().contains("seed"), "{}", v);
+    // Bob's: the replay's commander died at 311 s, he says 250
+    let (_, v) = verify(&s, &t[3], b, facts(seed, 1, 1620, &[(1, 309, 1620)], Some(311), 314, "ui-76"));
+    assert_eq!(v["status"].as_str(), Some("rejected"), "{}", v);
+    // Carol's: another build than the checker's: no verdict, the run stays on the board, marked
+    let (_, v) = verify(&s, &t[3], c, facts(seed, 2, 3000, &[(1, 309, 1620), (2, 600, 3000)], None, 2100, "ui-90"));
+    assert_eq!(v["status"].as_str(), Some("unchecked"), "{}", v);
+    assert!(v["note"].as_str().unwrap().contains("build"), "{}", v);
+    let board = call("GET", &format!("{}/api/v1/survival/board?scope=week", s.base), Some(&t[0]), None).1;
+    let names: Vec<&str> = board["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Carol"], "{}", board);
 }
