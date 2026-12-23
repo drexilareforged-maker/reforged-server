@@ -553,11 +553,22 @@ async fn draw(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u6
 struct Cancel {
     #[serde(default)]
     why: String,
+    /// (fix-online3) a launcher after 0.23.7 whose own game closed: why, how far it had come, its exit code and its
+    /// seconds (launchlog.rs GameClosed; whatever isn't one of its words or a number is left out)
+    #[serde(default)]
+    reason: Value,
+    #[serde(default)]
+    stage: Value,
+    #[serde(default)]
+    exit: Value,
+    #[serde(default)]
+    ran: Value,
 }
 
 async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Cancel>) -> Res {
     let user = auth(&app, &headers)?;
-    app.lobbies.lock().unwrap().cancel(id, user.id, &b.why).map_err(bad)?;
+    let closed = crate::launchlog::GameClosed::said(b.reason.as_str(), b.stage.as_str(), b.exit.as_i64(), b.ran.as_u64());
+    app.lobbies.lock().unwrap().cancel(id, user.id, &b.why, closed).map_err(bad)?;
     Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
 }
 

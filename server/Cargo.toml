@@ -3,7 +3,7 @@
 # One program with SQLite. Build: cargo build --release (Windows here for tests; Linux on the rented server).
 [package]
 name = "sc64-server"
-version = "0.9.0"  # (2026-12-22: 0.9.0, a second relay for games (`sc64-server relay`, Moscow first) chosen per game from the players' pings, online game data signed and encrypted for new launchers, the launchers' API reachable through a relay (PROXY header from listed relays only); old launchers play exactly as before; earlier: 0.8.4)
+version = "0.9.1"  # (2026-12-23: 0.9.1, keeps the reason a player's game closed; tells the lobby who has an old launcher; earlier: 2026-12-22: 0.9.0, a second relay for games (`sc64-server relay`, Moscow first) chosen per game from the players' pings, online game data signed and encrypted for new launchers, the launchers' API reachable through a relay (PROXY header from listed relays only); old launchers play exactly as before; earlier: 0.8.4)
 edition = "2021"
 publish = false
 

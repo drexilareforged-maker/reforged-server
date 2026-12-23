@@ -265,6 +265,11 @@ impl Lobby {
             if let Some(n) = &m.need {
                 o["need"] = n.json();
             }
+            // (TODO 51: a launcher that said its ping but not the sealed format, before 0.23.7: with it in the game no remote
+            // relay can be used, for anybody. The lobby names it before the start.)
+            if m.relay_proto < remote::PROTO && (m.ping.is_some() || m.cpu.is_some()) {
+                o["old_launcher"] = json!(true);
+            }
             o
         }).collect::<Vec<_>>());
         v["files"] = json!(self.files.keys().map(|(k, n)| json!({ "kind": k, "name": n })).collect::<Vec<_>>());
@@ -324,7 +329,7 @@ impl Lobby {
         let at = self.start_at.take()?;
         let games = launchlog::distinct(self.start_info.iter().map(|(g, _)| g.as_str()));
         let launchers = launchlog::distinct(self.start_info.iter().map(|(_, l)| l.as_str()));
-        Some(LaunchEnd { class, archives, more, games, launchers, players: self.launch_members.len(), secs: at.elapsed().as_secs() })
+        Some(LaunchEnd { class, archives, more, games, launchers, players: self.launch_members.len(), secs: at.elapsed().as_secs(), closed: None })
     }
 }
 
@@ -689,7 +694,7 @@ impl Lobbies {
 
     /// A start that can't go on (a member's game found a problem, as another version or a missing map): everyone is
     /// back in the lobby, un-Ready, told why.
-    pub fn cancel(&mut self, id: u64, user_id: i64, why: &str) -> Result<(), String> {
+    pub fn cancel(&mut self, id: u64, user_id: i64, why: &str, closed: Option<launchlog::GameClosed>) -> Result<(), String> {
         let l = self.map.get_mut(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
         let who = l.member(user_id).map(|m| m.user.clone()).ok_or("You aren't in that lobby.")?;
         if !l.starting || l.in_game {
@@ -701,7 +706,10 @@ impl Lobbies {
         let why: String = why.chars().filter(|c| !c.is_control()).take(CHAT_LEN).collect();
         // (0.8.2) the reason's class and the archives it names go to launch-stats.log; its text (it names players) does not
         let (class, archives, more) = launchlog::classify(&why);
-        let ended = l.end_start(class, archives, more);
+        let mut ended = l.end_start(class, archives, more);
+        if let Some(e) = &mut ended {
+            e.closed = closed.filter(|_| class == "game closed");
+        }
         l.push_text("cancelled", Some(who), Some(if why.trim().is_empty() { "The game couldn't start.".into() } else { why }));
         if let Some(e) = ended {
             self.launch_log.write(&e);

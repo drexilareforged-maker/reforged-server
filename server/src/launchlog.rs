@@ -39,6 +39,31 @@ pub struct LaunchEnd {
     pub launchers: Vec<String>,
     pub players: usize,
     pub secs: u64,
+    /// class "game closed", from a launcher after 0.23.7: why the game closed
+    pub closed: Option<GameClosed>,
+}
+
+/// (fix-online3, TODO 70, 2026-12-23) Why a player's game closed before the battle, as their launcher read it from the
+/// game's exit code and its log (launcher/online closed.rs): words of these lists and numbers only, so nothing about a
+/// person can come in here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameClosed {
+    pub reason: &'static str,
+    pub stage: &'static str,
+    pub exit: Option<i32>,
+    pub ran: Option<u64>,
+}
+
+const REASONS: [&str; 11] = ["window", "menu", "crash", "card", "menus", "map", "blocked", "hung", "killed", "error", "unknown"];
+const STAGES: [&str; 5] = ["start", "check", "connect", "ready", "launch"];
+
+impl GameClosed {
+    /// From what a launcher sent; None when it sent no reason (0.23.7 and before) or one not known here
+    pub fn said(reason: Option<&str>, stage: Option<&str>, exit: Option<i64>, ran: Option<u64>) -> Option<GameClosed> {
+        let reason = REASONS.iter().copied().find(|r| Some(*r) == reason)?;
+        let stage = STAGES.iter().copied().find(|s| Some(*s) == stage).unwrap_or("?");
+        Some(GameClosed { reason, stage, exit: exit.and_then(|e| i32::try_from(e).ok()), ran: ran.map(|r| r.min(86400)) })
+    }
 }
 
 /// A version as one safe word: letters, digits and ._+- only, 24 characters at most; "?" when there is none
@@ -90,6 +115,15 @@ impl LaunchEnd {
             s.push_str(&format!(" more={}", self.more));
         }
         s.push_str(&format!(" game={} launcher={} players={} secs={}", self.games.join(","), self.launchers.join(","), self.players, self.secs));
+        if let Some(c) = &self.closed {
+            s.push_str(&format!(" reason={} stage={}", c.reason, c.stage));
+            if let Some(e) = c.exit {
+                s.push_str(&if e < 0 { format!(" exit=0x{:08X}", e as u32) } else { format!(" exit={}", e) });
+            }
+            if let Some(r) = c.ran {
+                s.push_str(&format!(" ran={}", r));
+            }
+        }
         s
     }
 }
@@ -97,8 +131,8 @@ impl LaunchEnd {
 /// The part of a cancel text after "differs from the host's:", up to the end of its sentence (a "." outside the [..]
 /// that holds the archives' names), and that bracket's content
 fn differs_part(text: &str) -> Option<(String, Option<String>)> {
-    const MARK: &str = "differs from the host's:";
-    let at = text.find(MARK)? + MARK.len();
+    // (ui-87: "The host's game differs from everyone else's: ..." when only the host's is another)
+    let at = ["differs from the host's:", "differs from everyone else's:"].iter().filter_map(|m| text.find(m).map(|i| i + m.len())).min()?;
     let rest = &text[at..];
     let mut depth = 0i32;
     let mut end = rest.len();
@@ -226,6 +260,7 @@ pub fn stats(path: &std::path::Path, since: i64) -> Value {
     let (mut total, mut ok, mut mixed_games, mut mixed_launchers) = (0u64, 0u64, 0u64, 0u64);
     let mut classes: BTreeMap<String, u64> = BTreeMap::new();
     let mut archives: BTreeMap<String, u64> = BTreeMap::new();
+    let mut closed: BTreeMap<String, u64> = BTreeMap::new();
     let mut games: BTreeMap<String, u64> = BTreeMap::new();
     let mut launchers: BTreeMap<String, u64> = BTreeMap::new();
     let (mut first, mut last) = (i64::MAX, 0i64);
@@ -241,6 +276,10 @@ pub fn stats(path: &std::path::Path, since: i64) -> Value {
         *classes.entry(class.replace('_', " ")).or_default() += 1;
         if *class == "ok" {
             ok += 1;
+        }
+        if *class == "game_closed" {
+            // (a line from before the reasons, or from an older launcher: "not said")
+            *closed.entry(kv.get("reason").map_or("not said".into(), |r| format!("{} at {}", r, kv.get("stage").unwrap_or(&"?")))).or_default() += 1;
         }
         for a in kv.get("archives").map(|a| a.split(',')).into_iter().flatten().filter(|a| !a.is_empty()) {
             *archives.entry(a.to_string()).or_default() += 1;
@@ -259,7 +298,7 @@ pub fn stats(path: &std::path::Path, since: i64) -> Value {
         }
     }
     json!({
-        "total": total, "ok": ok, "failed": total - ok, "classes": classes, "archives": archives, "games": games, "launchers": launchers,
+        "total": total, "ok": ok, "failed": total - ok, "classes": classes, "closed": closed, "archives": archives, "games": games, "launchers": launchers,
         "mixed_games": mixed_games, "mixed_launchers": mixed_launchers,
         "first": if total > 0 { json!(first) } else { Value::Null }, "last": if total > 0 { json!(last) } else { Value::Null },
     })
@@ -287,6 +326,7 @@ pub fn report(v: &Value) -> String {
         }
     };
     section(&mut s, "why not (class)", "classes", true);
+    section(&mut s, "why a game closed, and how far it had come", "closed", false);
     section(&mut s, "archives named (class code)", "archives", false);
     section(&mut s, "game builds in the starts", "games", false);
     section(&mut s, "launcher versions in the starts", "launchers", false);
@@ -338,9 +378,15 @@ mod tests {
 
     #[test]
     fn the_line_has_no_text_of_the_reason() {
-        let e = LaunchEnd { class: "player left", archives: vec![], more: 0, games: vec!["ui-75".into(), "ui-74".into()], launchers: vec!["0.23.2".into(), "?".into()], players: 3, secs: 41 };
+        let e = LaunchEnd { class: "player left", archives: vec![], more: 0, games: vec!["ui-75".into(), "ui-74".into()], launchers: vec!["0.23.2".into(), "?".into()], players: 3, secs: 41, closed: None };
         let l = e.line(1_766_318_400);
         assert_eq!(l, "t=1766318400 at=2025-12-21T12:00:00Z class=player_left game=ui-75,ui-74 launcher=0.23.2,? players=3 secs=41");
+        let e = LaunchEnd { class: "game closed", closed: GameClosed::said(Some("crash"), Some("ready"), Some(-1073741819), Some(17)), ..e };
+        assert!(e.line(0).ends_with(" class=game_closed game=ui-75,ui-74 launcher=0.23.2,? players=3 secs=41 reason=crash stage=ready exit=0xC0000005 ran=17"), "{}", e.line(0));
+        // only the known words come in
+        assert_eq!(GameClosed::said(Some("Bob crash"), Some("ready"), None, None), None);
+        assert_eq!(GameClosed::said(None, Some("ready"), Some(1), None), None);
+        assert_eq!(GameClosed::said(Some("window"), Some("Bob"), Some(1 << 40), None), Some(GameClosed { reason: "window", stage: "?", exit: None, ran: None }));
         assert_eq!(word("ui 75;x"), "ui_75_x");
         assert_eq!(word(""), "?");
     }

@@ -130,23 +130,40 @@ fn every_start_ends_in_one_anonymous_line_and_the_admin_reads_the_counts() {
         assert!(lines(&s).last().unwrap().contains(&format!(" class={} ", class)), "{:?}", lines(&s));
     }
 
+    // 6. (fix-online3) a game that closed: the launcher's own words for why; an older launcher's text alone; words not known
+    let said = "Alicename's game closed before the battle. It crashed (0xC0000005).";
+    for (body, end) in [
+        (json!({ "why": said, "reason": "crash", "stage": "connect", "exit": -1073741819, "ran": 9 }), " reason=crash stage=connect exit=0xC0000005 ran=9"),
+        (json!({ "why": "Alicename's game closed before the battle." }), ""),
+        (json!({ "why": said, "reason": "Alicename did it", "stage": 5, "exit": "Alicename", "ran": null }), ""),
+        (json!({ "why": said, "reason": "window", "stage": "Alicename", "exit": 0 }), " reason=window stage=? exit=0"),
+    ] {
+        let id = launch(&s, &hostess, &alice, "ui-75", "ui-75", "0.23.2", "0.23.2");
+        assert_eq!(call("POST", &api(&format!("/api/v1/lobbies/{}/cancel", id)), Some(&alice), Some(body)).0, 200);
+        let l = lines(&s).last().unwrap().clone();
+        assert!(l.contains(" class=game_closed "), "{}", l);
+        let after = l.split_once(" secs=").unwrap().1.split_once(' ').map(|x| format!(" {}", x.1)).unwrap_or_default();
+        assert_eq!(after, end, "{}", l);
+    }
+
     // no name, no account number, no text of a reason is in the file
     let all = std::fs::read_to_string(s.data.join("launch-stats.log")).unwrap();
     for secret in ["Hostessname", "Alicename", "Carolname", "Total Mayhem", "Delete the mod", "127.0.0.1"] {
         assert!(!all.contains(secret), "{} in {}", secret, all);
     }
-    assert_eq!(all.lines().count(), 7);
+    assert_eq!(all.lines().count(), 11);
 
     // the admin reads the counts; a player may not
     assert_eq!(call("GET", &api("/api/v1/admin/launch-stats"), Some(&alice), None).0, 403);
     assert_eq!(call("GET", &api("/api/v1/admin/launch-stats"), None, None).0, 401);
     let (st, v) = call("GET", &api("/api/v1/admin/launch-stats?days=7"), Some(&carol), None);
     assert_eq!(st, 200, "{}", v);
-    assert_eq!((v["total"].as_u64(), v["ok"].as_u64(), v["failed"].as_u64(), v["days"].as_i64()), (Some(7), Some(1), Some(6), Some(7)));
-    assert_eq!(v["classes"], json!({"ok": 1, "code": 1, "player left": 1, "lobby closed": 1, "map": 1, "mod": 1, "other": 1}));
+    assert_eq!((v["total"].as_u64(), v["ok"].as_u64(), v["failed"].as_u64(), v["days"].as_i64()), (Some(11), Some(1), Some(10), Some(7)));
+    assert_eq!(v["classes"], json!({"ok": 1, "code": 1, "player left": 1, "lobby closed": 1, "map": 1, "mod": 1, "other": 1, "game closed": 4}));
+    assert_eq!(v["closed"], json!({"crash at connect": 1, "window at ?": 1, "not said": 2}));
     assert_eq!(v["archives"], json!({"gamedata/lua.scd:changed": 1, "gamedata/01_UnitCap_Incr..:extra": 1}));
-    assert_eq!(v["games"], json!({"ui-75": 7}));
-    assert_eq!(v["launchers"]["0.23.2"], 5);
+    assert_eq!(v["games"], json!({"ui-75": 11}));
+    assert_eq!(v["launchers"]["0.23.2"], 9);
     assert_eq!(v["launchers"]["0.23.2,0.23.0"], 1);
     assert_eq!(v["mixed_launchers"], 1);
 
@@ -154,6 +171,6 @@ fn every_start_ends_in_one_anonymous_line_and_the_admin_reads_the_counts() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_sc64-server")).args(["launch-stats", "--days", "7", "--data"]).arg(&s.data).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "{}", text);
-    assert!(text.contains("7 starts: 1 began a battle (14%), 6 did not"), "{}", text);
+    assert!(text.contains("11 starts: 1 began a battle (9%), 10 did not"), "{}", text);
     assert!(text.contains("gamedata/lua.scd:changed") && text.contains("code") && text.contains("player left"), "{}", text);
 }
