@@ -13,9 +13,13 @@ pub mod live;
 pub mod lobby;
 pub mod more;
 pub mod problems;
+pub mod proxyproto;
 pub mod ratings;
 pub mod records;
 pub mod relay;
+pub mod relayapi;
+pub mod relaynode;
+pub mod remote;
 pub mod safety;
 pub mod setup;
 pub mod social;
@@ -55,6 +59,10 @@ pub struct App {
     pub problem_limits: Mutex<problems::Limits>,
     /// (0.8.0) Reforged Survival's limits (src/survival.rs; memory only)
     pub rsurv_limits: Mutex<survival::Limits>,
+    /// (0.9.0) The remote relays and their health (src/remote.rs)
+    pub remote: Mutex<remote::Remote>,
+    /// (0.9.0, relay3) The API's open connections (src/guard.rs), and the remote relays whose API forward it takes
+    pub connections: Arc<guard::Connections>,
 }
 
 pub fn hash_password(password: &str) -> String {
@@ -128,6 +136,9 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
     lobbies.launch_log.path = Some(cfg.data.join(launchlog::FILE));
     let lobbies = Arc::new(Mutex::new(lobbies));
     let stats = Arc::new(Mutex::new(relay::Stats::default()));
+    // (0.7.5) every connection through src/guard.rs, plain or TLS: time limits, a limit per address, failed accepts
+    // waited out; (relay3) made before the App, which tells it the remote relays' addresses
+    let connections = Arc::new(guard::Connections::default());
     let mut live = live::Live::default();
     if let Some(d) = cfg.live_delay {
         live.delay = d;
@@ -149,7 +160,11 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
         chat_sent: Mutex::new(HashMap::new()),
         problem_limits: Mutex::new(problems::Limits::default()),
         rsurv_limits: Mutex::new(survival::Limits::default()),
+        remote: Mutex::new(remote::Remote::default()),
+        connections: connections.clone(),
     });
+    // (0.9.0) the remote relays: read now, so that the first Launch knows them, and again every few seconds
+    remote::refresh(&app);
     more::backfill_replay_lengths(&app);
     // (0.6.0) old replays let go, at the start and every six hours (src/safety.rs); (0.7.3) and the problem reports
     // older than problems::KEEP_DAYS days (so at least once a day)
@@ -186,6 +201,7 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 beat += 1;
                 app.lobbies.lock().unwrap().sweep();
+                remote::refresh(&app);
                 more::reload_notice(&app);
                 social::match_queue(&app);
                 if beat % 12 == 0 {
@@ -199,9 +215,6 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let http_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-    // (0.7.5) every connection through src/guard.rs, plain or TLS: time limits, a limit per address, failed accepts
-    // waited out
-    let connections = Arc::new(guard::Connections::default());
     let (tls, fingerprint) = if cfg.plain {
         (None, String::new())
     } else {

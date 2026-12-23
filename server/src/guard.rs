@@ -12,6 +12,13 @@
 //     as before; HTTP/1.1 also has hyper's own limit for a request head after the first (the same `idle`);
 //   - an accept that fails (out of open files and the like) is said once a minute, tried again after a short pause
 //     that grows to a second, and never ends the server.
+// (0.9.0, relay3) A connection from a remote relay listed in relays.json (its address) may begin with a PROXY v2 header
+// (src/proxyproto.rs): the launcher's own connection, passed on by the relay byte for byte, with the launcher's address in
+// front, signed with the relay's key. That address is then the connection's address everywhere (the limits per address here,
+// the sign-up and sign-in limits, the reports' limit: every handler reads ConnectInfo), and the connection is held to the limit
+// per address under it; X-Forwarded-For is taken out of its requests (only Caddy on this machine may name an address that way).
+// The relay's own address may hold up to RELAY_MOST connections at once (each launcher's are counted under its own address
+// too). From any other address nothing is read ahead: a PROXY header goes to TLS as it is, which refuses it.
 use axum::extract::ConnectInfo;
 use axum::Router;
 use axum_server::accept::Accept;
@@ -26,7 +33,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -40,6 +47,8 @@ pub const FIRST_REQUEST: Duration = Duration::from_secs(15);
 pub const IDLE: Duration = Duration::from_secs(60);
 /// Connections at once from one address, at most
 pub const PER_ADDRESS: usize = 64;
+/// (relay3) Connections at once from a remote relay's address (the launchers it passes on are each held to PER_ADDRESS too)
+pub const RELAY_MOST: usize = 4096;
 /// A failed accept: the first pause, and the longest
 const PAUSE_FIRST: Duration = Duration::from_millis(50);
 const PAUSE_MOST: Duration = Duration::from_secs(1);
@@ -70,6 +79,11 @@ impl Default for Limits {
 pub struct Connections {
     open: Mutex<HashMap<IpAddr, usize>>,
     refused: AtomicU64,
+    /// (relay3) the remote relays whose connections may carry a PROXY v2 header: their keys by their address (src/remote.rs
+    /// sets it from relays.json every few seconds)
+    relays: RwLock<HashMap<IpAddr, Vec<[u8; 32]>>>,
+    carried: AtomicU64,
+    proxy_refused: AtomicU64,
 }
 
 impl Connections {
@@ -84,6 +98,23 @@ impl Connections {
     /// Connections closed at once for being over the limit, since the start
     pub fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
+    }
+    /// (relay3) The remote relays' addresses and keys whose PROXY headers are read (none: no header is read from anyone)
+    pub fn set_relays(&self, relays: HashMap<IpAddr, Vec<[u8; 32]>>) {
+        let relays = relays.into_iter().map(|(ip, k)| (ip.to_canonical(), k)).collect();
+        *self.relays.write().unwrap() = relays;
+    }
+    /// The keys of the relays at `ip`, when it is one
+    pub fn relay_keys(&self, ip: IpAddr) -> Option<Vec<[u8; 32]>> {
+        self.relays.read().unwrap().get(&ip.to_canonical()).cloned()
+    }
+    /// Connections a relay passed on with a good header, since the start
+    pub fn carried(&self) -> u64 {
+        self.carried.load(Ordering::Relaxed)
+    }
+    /// Connections from a relay's address closed for a bad header (malformed, unsigned, a wrong signature, too old, too slow)
+    pub fn proxy_refused(&self) -> u64 {
+        self.proxy_refused.load(Ordering::Relaxed)
     }
     /// A place for one more connection from `ip`, unless it has `most` open already
     pub fn take(self: &Arc<Self>, ip: IpAddr, most: usize) -> Option<Slot> {
@@ -212,7 +243,15 @@ pub async fn serve<L: Listen>(mut listener: L, router: Router, tls: Option<Rustl
             }
         };
         let ip = peer.ip().to_canonical();
-        let most = if limits.loopback_free && ip.is_loopback() { usize::MAX } else { limits.per_address };
+        // (relay3) a remote relay's address: its header (if any) is read in the connection's task, below
+        let relay_keys = table.relay_keys(ip);
+        let most = if relay_keys.is_some() {
+            RELAY_MOST.max(limits.per_address)
+        } else if limits.loopback_free && ip.is_loopback() {
+            usize::MAX
+        } else {
+            limits.per_address
+        };
         let Some(slot) = table.take(ip, most) else {
             // (closed at once with a reset: no file kept for it, nothing left waiting on either side)
             let _ = tcp.set_zero_linger();
@@ -222,18 +261,39 @@ pub async fn serve<L: Listen>(mut listener: L, router: Router, tls: Option<Rustl
             }
             continue;
         };
-        let (builder, router, acceptor, limits) = (builder.clone(), router.clone(), acceptor.clone(), limits.clone());
+        let (builder, router, acceptor, limits, table) = (builder.clone(), router.clone(), acceptor.clone(), limits.clone(), table.clone());
         tokio::spawn(async move {
             let _slot = slot;
             let opened = tokio::time::Instant::now();
+            // (relay3) from a relay: its header read within the handshake's time, and the launcher's address held to the limit
+            // per address (loopback or not: a relay's launchers are never this machine's web server)
+            let (io, peer, carried_slot) = match relay_keys {
+                None => (Prefixed::new(tcp, Vec::new()), peer, None),
+                Some(keys) => match tokio::time::timeout(limits.handshake, read_proxy(tcp, &keys, crate::db::now())).await {
+                    Ok(Ok((io, None))) => (io, peer, None),
+                    Ok(Ok((io, Some(source)))) => {
+                        let Some(s) = table.take(source.ip(), limits.per_address) else { return };
+                        table.carried.fetch_add(1, Ordering::Relaxed);
+                        (io, source, Some(s))
+                    }
+                    // a header that is wrong, unsigned or old: counted; closed or silent before a whole header came (a port
+                    // check, a launcher gone): just closed, it is no bad header
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        table.proxy_refused.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    _ => return,
+                },
+            };
+            let carried = carried_slot.is_some();
             match acceptor {
                 Some(acceptor) => {
                     // (the acceptor has the same limit inside; this one holds whatever it does)
-                    if let Ok(Ok((tls, ()))) = tokio::time::timeout(limits.handshake, acceptor.accept(tcp, ())).await {
-                        connection(tls, peer, opened, &builder, router, &limits).await;
+                    if let Ok(Ok((tls, ()))) = tokio::time::timeout(limits.handshake, acceptor.accept(io, ())).await {
+                        connection(tls, peer, carried, opened, &builder, router, &limits).await;
                     }
                 }
-                None => connection(tcp, peer, opened, &builder, router, &limits).await,
+                None => connection(io, peer, carried, opened, &builder, router, &limits).await,
             }
         });
     }
@@ -302,8 +362,88 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
     }
 }
 
-/// One connection's HTTP (1.1 or 2), until it ends or a limit closes it
-async fn connection<S>(io: S, peer: SocketAddr, opened: tokio::time::Instant, builder: &Builder<TokioExecutor>, router: Router, limits: &Limits)
+/// (relay3) The bytes a connection from a relay's address begins with: a PROXY v2 header (read, checked and taken off) or the
+/// launcher's or the relay's own first bytes (given back to whoever reads the stream). Ok(the stream, the launcher's address:
+/// None when there is no header, or a LOCAL one: the relay's own connection). Err: a header that is wrong or not signed by a
+/// relay at that address, or the connection closed.
+pub async fn read_proxy<S: AsyncRead + Unpin>(mut io: S, keys: &[[u8; 32]], now: i64) -> io::Result<(Prefixed<S>, Option<SocketAddr>)> {
+    use crate::proxyproto::{header_len, parse, verify, SIG};
+    use tokio::io::AsyncReadExt;
+    let bad = |e: crate::proxyproto::ProxyError| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e));
+    let mut got: Vec<u8> = Vec::with_capacity(64);
+    let mut buf = [0u8; 600];
+    loop {
+        let k = got.len().min(SIG.len());
+        if got[..k] != SIG[..k] {
+            return Ok((Prefixed::new(io, got), None));
+        }
+        if got.len() >= 16 {
+            let total = header_len(&got[..16]).map_err(bad)?;
+            if got.len() >= total {
+                let source = verify(&parse(&got[..total]).map_err(bad)?, keys, now).map_err(bad)?;
+                let rest = got.split_off(total);
+                return Ok((Prefixed::new(io, rest), source));
+            }
+        }
+        let n = io.read(&mut buf).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// A stream with bytes read from it ahead given back first
+pub struct Prefixed<S> {
+    inner: S,
+    ahead: Vec<u8>,
+    at: usize,
+}
+
+impl<S> Prefixed<S> {
+    pub fn new(inner: S, ahead: Vec<u8>) -> Prefixed<S> {
+        Prefixed { inner, ahead, at: 0 }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.at < this.ahead.len() {
+            let n = (this.ahead.len() - this.at).min(buf.remaining());
+            buf.put_slice(&this.ahead[this.at..this.at + n]);
+            this.at += n;
+            if this.at == this.ahead.len() {
+                this.ahead = Vec::new();
+                this.at = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// One connection's HTTP (1.1 or 2), until it ends or a limit closes it. `carried`: a relay passed it on (relay3): no
+/// X-Forwarded-For of its requests is believed.
+async fn connection<S>(io: S, peer: SocketAddr, carried: bool, opened: tokio::time::Instant, builder: &Builder<TokioExecutor>, router: Router, limits: &Limits)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -314,6 +454,9 @@ where
             seen.asked.store(true, Ordering::Relaxed);
             // (the handlers that limit by address read it as before)
             req.extensions_mut().insert(ConnectInfo(peer));
+            if carried {
+                req.headers_mut().remove("x-forwarded-for");
+            }
             let mut router = router.clone();
             tower_service::Service::call(&mut router, req)
         })

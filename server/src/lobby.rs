@@ -11,6 +11,7 @@
 // A launcher of one kind can't join a lobby of the other: it is told to update.
 use crate::db::{random_code, User};
 use crate::launchlog::{self, LaunchEnd, LaunchLog};
+use crate::remote::{self, GameRelay, PingInfo, RelayPolicy};
 use crate::setup::{Kind, Setup};
 use rand::Rng;
 use serde_json::{json, Value};
@@ -49,6 +50,12 @@ pub struct Member {
     /// (server 0.8.2) Its launcher's version, as its launcher says it with its ping and PC speed ({ "stats": { "launcher" } },
     /// once after it enters a lobby; "" from an older launcher)
     pub launcher: String,
+    /// (server 0.9.0) Whether its launcher speaks the sealed relay format (stats.relay_proto, remote.rs PROTO) and its trips
+    /// (ms) to each remote relay (stats.relay_pings), measured by its launcher; its trip to the main relay is `ping`
+    pub relay_proto: u64,
+    pub relay_pings: HashMap<String, u32>,
+    /// (relay3) its launcher said the main relay does not answer it (stats.main_relay "unreachable"); a later ping clears it
+    pub main_unreachable: bool,
 }
 
 /// What a member lacks (from its launcher's { "need": { map, mods, how, pct } }); all of it bounded
@@ -91,7 +98,7 @@ impl Need {
 
 impl Member {
     fn new(user: User, ticket: [u8; 16], version: String) -> Member {
-        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None, launcher: String::new() }
+        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None, launcher: String::new(), relay_proto: 0, relay_pings: HashMap::new(), main_unreachable: false }
     }
 }
 
@@ -142,6 +149,9 @@ pub struct Lobby {
     /// version) then. None once it has ended in a line of launch-stats.log (launchlog.rs), so a start is told once.
     pub start_at: Option<Instant>,
     pub start_info: Vec<(String, String)>,
+    /// (server 0.9.0) The relay this game's traffic goes through, chosen at the host's Launch (remote.rs choose), its tickets
+    /// at a remote relay and its sealing keys
+    pub game_relay: Option<GameRelay>,
 }
 
 /// (U1, 2026-12-11) The lobby option "Observers" (key LobbyObservers, the launcher's data.js; a lobby's own, never in the
@@ -329,6 +339,8 @@ pub struct Lobbies {
     pub kicked: HashMap<(u64, i64), (String, Instant)>,
     /// (0.8.2) Where the ends of starts are written (launchlog.rs)
     pub launch_log: LaunchLog,
+    /// (0.9.0) Which remote relays are on and up now (refreshed every few seconds from remote.rs), for the choice at a Launch
+    pub policy: RelayPolicy,
 }
 
 pub struct NewLobby {
@@ -412,6 +424,7 @@ impl Lobbies {
             files: HashMap::new(),
             start_at: None,
             start_info: Vec::new(),
+            game_relay: None,
         };
         lobby.push("joined", Some(host));
         self.map.insert(id, lobby);
@@ -552,6 +565,21 @@ impl Lobbies {
             if let Some(v) = stats.get("launcher").and_then(Value::as_str) {
                 m.launcher = launchlog::word(v);
             }
+            // (0.9.0) the sealed relay format and the trips to the remote relays; a launcher before it sends neither
+            if let Some(p) = stats.get("relay_proto").and_then(Value::as_u64) {
+                m.relay_proto = p;
+            }
+            if let Some(p) = stats.get("relay_pings") {
+                m.relay_pings = remote::clean_pings(p);
+            }
+            // (relay3) none of its pings to the main relay came back: a network that blocks it (the choice then takes a remote
+            // relay that every member reaches); a ping that came back says the opposite
+            if stats.get("main_relay").and_then(Value::as_str) == Some("unreachable") {
+                m.main_unreachable = true;
+                m.ping = None;
+            } else if stats.get("ping").and_then(Value::as_u64).is_some() {
+                m.main_unreachable = false;
+            }
             if first {
                 let user = m.user.clone();
                 l.push("stats", Some(user));
@@ -610,6 +638,7 @@ impl Lobbies {
     /// The host's Launch: the setup it saw (`rev`) is the one now, every other member Ready with the host's game
     /// build, two armies at least. Then the lobby leaves the list and every member's launcher starts its game.
     pub fn launch(&mut self, id: u64, user_id: i64, rev: u64) -> Result<(), String> {
+        let policy = self.policy.clone();
         let l = self.open_setup(id, user_id)?;
         if l.host != user_id {
             return Err("Only the host launches the game.".into());
@@ -625,6 +654,14 @@ impl Lobbies {
         l.launch_members = l.members.iter().map(|m| m.user.clone()).collect();
         l.start_at = Some(Instant::now());
         l.start_info = l.members.iter().map(|m| (m.version.clone(), m.launcher.clone())).collect();
+        // (0.9.0) the relay for this game and its keys: before the launch event, so that the launchers find them when they ask
+        let infos: Vec<PingInfo> = l.members.iter().map(|m| PingInfo { capable: m.relay_proto >= remote::PROTO, main: m.ping, relays: m.relay_pings.clone(), main_unreachable: m.main_unreachable }).collect();
+        let decision = remote::choose(&policy, &infos, Instant::now());
+        let users: Vec<i64> = l.members.iter().map(|m| m.user.id).collect();
+        l.game_relay = Some(GameRelay::new(&decision, &users));
+        // (relay3) and how many members said they cannot reach it (no names in the log)
+        let unreached = if decision.unreached.is_empty() { String::new() } else { format!("; {} member(s) cannot reach it", decision.unreached.len()) };
+        println!("sc64-server: lobby {} relay: {}{} ({}{})", id, match &decision.choice { remote::Choice::Main => "main", remote::Choice::Remote(r) => r.as_str() }, if decision.sealed { ", sealed" } else { ", plain" }, decision.why, unreached);
         l.push("launch", None);
         Ok(())
     }
@@ -659,6 +696,7 @@ impl Lobbies {
             return Ok(());
         }
         l.starting = false;
+        l.game_relay = None;
         l.unready_all();
         let why: String = why.chars().filter(|c| !c.is_control()).take(CHAT_LEN).collect();
         // (0.8.2) the reason's class and the archives it names go to launch-stats.log; its text (it names players) does not
@@ -810,13 +848,17 @@ impl Lobbies {
     /// (0.5.0) `user` back into the battle under way in lobby `id`, which they were in when it began: a member again
     /// with a new relay ticket (the same one when they are still a member), and every member told ("rejoin"), whose
     /// launchers then connect their games to them. Ok: (the ticket, the game's id). Err: why not.
-    pub fn rejoin(&mut self, id: u64, user: User, version: &str) -> Result<([u8; 16], String), String> {
+    pub fn rejoin(&mut self, id: u64, user: User, version: &str, relay_proto: u64) -> Result<([u8; 16], String), String> {
         let Some(l) = self.map.get(&id) else { return Err("That battle has ended.".into()) };
         if l.closed || !l.in_game {
             return Err("That battle isn't under way any more.".into());
         }
         if !l.launch_members.iter().any(|u| u.id == user.id) {
             return Err("You weren't in that battle when it began.".into());
+        }
+        // (0.9.0) a game whose traffic is sealed can be rejoined only by a launcher that speaks the sealed format
+        if l.game_relay.as_ref().map_or(false, |g| g.sealed) && relay_proto < remote::PROTO {
+            return Err("This battle's traffic is sealed, which your launcher is too old for: update your launcher (the Continue button), then come back.".into());
         }
         let game = l.game.clone();
         let ticket = match l.member(user.id) {
@@ -834,6 +876,10 @@ impl Lobbies {
             }
         };
         let l = self.map.get_mut(&id).unwrap();
+        // (0.9.0) new keys for every pair with the one who comes back; the others fetch them when they hear "rejoin"
+        if let Some(g) = l.game_relay.as_mut() {
+            g.rekey(user.id);
+        }
         l.push("rejoin", Some(user));
         Ok((ticket, game))
     }

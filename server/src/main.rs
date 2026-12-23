@@ -1,6 +1,12 @@
 // sc64-server: the SupCom 64 server, and its admin commands.
 //   sc64-server serve   [--data <dir>] [--http 0.0.0.0:16500] [--relay 0.0.0.0:16501] [--plain] [--live-delay SECONDS]
 //                       [--per-address N]   (0.7.5) the API's connections at once from one address (64 unless said)
+//   sc64-server relay   --listen 0.0.0.0:16503 --main https://<main>:16500 --main-cert <pem> --id moscow --key-file <file> [--workers N]
+//                       (0.9.0) a remote relay: carries the games the main server assigns to it, holds no accounts or data
+//                       [--api-listen 0.0.0.0:16502 [--api-main HOST:PORT] [--api-max N]]   (relay3) and forwards the launchers'
+//                       API connections to the main server (TLS passed through; their addresses in a signed PROXY v2 header)
+//   sc64-server relays  [on|off] [--data <dir>]                        (0.9.0) the remote relays, their health, the one switch
+//   sc64-server relays api on|off [--data <dir>]                       (relay3) the relays' API forward taken or not
 //   sc64-server invite  [count] [--note <text>] [--data <dir>]     new invite codes, one account each
 //   sc64-server invites [--data <dir>]                              the codes, and who used them
 //   sc64-server users   [--data <dir>]
@@ -28,6 +34,8 @@ use std::path::PathBuf;
 fn usage() -> ! {
     eprintln!(
         "usage: sc64-server serve [--data DIR] [--http ADDR] [--relay ADDR] [--plain] [--live-delay SECONDS] [--per-address N]\n       \
+         sc64-server relay --listen ADDR --main URL --main-cert PEM --id ID --key-file FILE [--workers N] [--api-listen ADDR [--api-main HOST:PORT] [--api-max N]]   (a remote relay)\n       \
+         sc64-server relays [on|off | api on|off] [--data DIR]\n       \
          sc64-server invite [COUNT] [--note TEXT] | invites | users | ban NAME [--days N] [--reason T] | unban NAME   [--data DIR]\n       \
          sc64-server mute NAME [--hours N] | unmute NAME | admin NAME on|off | reports [--all] | report-done ID   [--data DIR]\n       \
          sc64-server maps [--all] | approve-map ID | reject-map ID [--note T] | notice TEXT [--minutes N] | notice --clear | games | launch-stats [--days N]   [--data DIR]\n       \
@@ -110,6 +118,51 @@ fn main() {
                 println!("sc64-server: stopped");
             });
         }
+        // (0.9.0) a remote relay: no data folder, no database; its secret key and the main server's certificate are all it is given
+        "relay" => {
+            let need = |name: &str| opt(name).unwrap_or_else(|| usage());
+            // (the certificate is needed for an https main server; a main server on this machine over plain http, the tests', needs none)
+            let main = need("--main");
+            let pin = if main.starts_with("https://") {
+                let pem = std::fs::read(need("--main-cert")).unwrap_or_else(|e| fail(&format!("--main-cert: {}", e)));
+                sc64_server::relaynode::pin_of_pem(&pem).unwrap_or_else(|e| fail(&e))
+            } else {
+                [0u8; 32]
+            };
+            let key = std::fs::read_to_string(need("--key-file")).ok().and_then(|t| sc64_server::remote::unhex32(&t)).unwrap_or_else(|| fail("--key-file: missing, or not 64 hex digits"));
+            let workers = opt("--workers").map(|s| s.parse::<usize>().unwrap_or_else(|_| usage())).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(4));
+            // (relay3) the API forward: to the main server's API port (that of --main unless --api-main names another)
+            let api = opt("--api-listen").map(|l| {
+                let listen = l.parse().unwrap_or_else(|_| usage());
+                let to = match opt("--api-main") {
+                    Some(m) => sc64_server::relayapi::main_addr(&format!("tcp://{}", m)).unwrap_or_else(|e| fail(&e)),
+                    None => sc64_server::relayapi::main_addr(&main).unwrap_or_else(|e| fail(&e)),
+                };
+                let mut a = sc64_server::relayapi::ApiOpts::new(listen, to, key);
+                if let Some(n) = opt("--api-max") {
+                    a.max = n.parse::<usize>().ok().filter(|n| *n > 0).unwrap_or_else(|| usage());
+                }
+                a
+            });
+            let o = sc64_server::relaynode::Opts { listen: need("--listen").parse().unwrap_or_else(|_| usage()), main, pin, id: need("--id"), key, workers, api };
+            if let Err(e) = sc64_server::relaynode::run(o) {
+                fail(&e);
+            }
+        }
+        "relays" => match words.get(1).map(String::as_str) {
+            Some("api") => match words.get(2).map(String::as_str) {
+                Some(w @ ("on" | "off")) => {
+                    sc64_server::remote::set_api(&data, w == "on").unwrap_or_else(|e| fail(&e));
+                    println!("the relays' API forward is {} (read within a few seconds; connections already open go on)", w.to_uppercase());
+                }
+                _ => usage(),
+            },
+            Some(w @ ("on" | "off")) => {
+                sc64_server::remote::set_enabled(&data, w == "on").unwrap_or_else(|e| fail(&e));
+                println!("remote relays are {} (the server reads the list every few seconds; games already launched keep their relay)", w.to_uppercase());
+            }
+            _ => print!("{}", sc64_server::remote::report(&data)),
+        },
         "invite" => {
             let n = words.get(1).and_then(|s| s.parse().ok()).unwrap_or(1usize).clamp(1, 100);
             for code in open().make_invites(n, &opt("--note").unwrap_or_default()) {

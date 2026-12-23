@@ -75,6 +75,8 @@ pub type Res = Result<Json<Value>, ApiError>;
 pub fn router(app: Arc<App>) -> Router {
     let r = Router::new()
         .route("/api/v1/info", get(info))
+        // (relay3) the launchers' route check: a fixed answer of PROBE_BYTES
+        .route("/api/v1/probe", get(probe))
         .route("/api/v1/signup", post(signup))
         .route("/api/v1/signin", post(signin))
         .route("/api/v1/signout", post(signout))
@@ -94,6 +96,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/lobbies/{id}/kick", post(kick))
         .route("/api/v1/lobbies/{id}/save", get(lobby_save).post(lobby_save_upload))
         .route("/api/v1/lobbies/{id}/events", get(events))
+        .route("/api/v1/lobbies/{id}/relay", get(game_relay))
+        .route("/api/v1/relay/sync", post(relay_sync))
         .route("/api/v1/lobbies/{id}/view", get(lobby_view))
         .route("/api/v1/replays", get(replays).post(upload_replay))
         .route("/api/v1/replays/{id}/file", get(replay_file))
@@ -166,9 +170,66 @@ pub fn too_many_tries(app: &App, ip: IpAddr) -> bool {
     v.len() > 20
 }
 
+/// (relay3) The size of /api/v1/probe's answer. A launcher checks its route to this server with it at its start: more than the
+/// 16 to 20 KB after which some networks stall a connection to a foreign server they throttle (the TLS handshake and a small
+/// answer pass, a bigger one never ends), so that a route stalled that way is found in seconds and a mirror is tried.
+pub const PROBE_BYTES: usize = 32 * 1024;
+
+async fn probe() -> impl axum::response::IntoResponse {
+    ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")], vec![0u8; PROBE_BYTES])
+}
+
 async fn info(State(app): State<Arc<App>>) -> Res {
     Ok(Json(json!({ "server": "SupCom 64", "version": env!("CARGO_PKG_VERSION"), "relay_port": app.relay_port, "invite_only": !crate::safety::open_signup(&app.data),
-                    "notice": crate::more::notice_json(&app), "live_delay": app.live.lock().unwrap().delay.as_secs() })))
+                    "notice": crate::more::notice_json(&app), "live_delay": app.live.lock().unwrap().delay.as_secs(),
+                    "relay_proto": crate::remote::PROTO, "relays": app.remote.lock().unwrap().public(Instant::now()) })))
+}
+
+// (0.9.0) What this member's launcher needs for its game's traffic: which relay (a remote one's address and this member's ticket
+// there; none: the main relay), whether the traffic is sealed, and the keys it seals what it sends and opens what it gets
+// with. Over HTTPS to a member only. An older launcher never asks, and an older server has no such route (the launcher then
+// uses the main relay and the plain format, as before).
+async fn game_relay(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>) -> Res {
+    let user = auth(&app, &headers)?;
+    let l = app.lobbies.lock().unwrap();
+    let lobby = l.map.get(&id).filter(|l| !l.closed).ok_or_else(|| bad("That lobby has closed."))?;
+    if lobby.member(user.id).is_none() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "You aren't in that lobby.".into()));
+    }
+    let addr = lobby.game_relay.as_ref().and_then(|g| g.remote.as_ref()).and_then(|r| app.remote.lock().unwrap().conf.relays.iter().find(|x| &x.id == r).map(|x| x.addr.clone()));
+    let doc = match &lobby.game_relay {
+        Some(g) => g.doc(user.id, &lobby.game, addr.as_deref()),
+        None => json!({ "proto": crate::remote::PROTO, "game": lobby.game, "sealed": false, "relay": null }),
+    };
+    Ok(Json(doc))
+}
+
+// (0.9.0) A remote relay's poll (src/remote.rs): headers X-Relay-Id, X-Relay-Time (unix seconds) and X-Relay-Mac (HMAC-SHA256
+// over the label, id, time and body, hex); body { "have": "<hash of the list it holds>", "stats": {..} }. Answer: { "time",
+// "same": true } when the relay holds the current list, else { "time", "have": hash, "tickets": [[ticket hex, lobby, member]] }.
+async fn relay_sync(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Res {
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let (id, mac) = (h("x-relay-id"), h("x-relay-mac"));
+    let time: i64 = h("x-relay-time").parse().unwrap_or(0);
+    let (unix, now) = (crate::db::now(), Instant::now());
+    if let Err(e) = app.remote.lock().unwrap().check_sync(&id, time, &mac, &body, unix, now) {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, e.message().into()));
+    }
+    let b: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let (list, hash) = crate::remote::tickets_for(&app.lobbies.lock().unwrap(), &id);
+    {
+        // (the lobbies' view of which relays are up is brought up to date at once, not at the next beat)
+        let mut r = app.remote.lock().unwrap();
+        r.note_sync(&id, b["have"].as_str().unwrap_or("").to_string(), b["stats"].clone(), now);
+        let policy = r.policy(now);
+        drop(r);
+        app.lobbies.lock().unwrap().policy = policy;
+    }
+    if b["have"].as_str() == Some(hash.as_str()) {
+        return Ok(Json(json!({ "time": unix, "same": true })));
+    }
+    let tickets: Vec<Value> = list.iter().map(|(t, l, u)| json!([crate::db::hex(t), l, u])).collect();
+    Ok(Json(json!({ "time": unix, "have": hash, "tickets": tickets })))
 }
 
 #[derive(Deserialize)]
@@ -415,12 +476,15 @@ async fn rejoinable(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
 struct Rejoin {
     #[serde(default)]
     version: String,
+    /// (0.9.0) the sealed relay format's version, from a launcher that speaks it
+    #[serde(default)]
+    relay_proto: u64,
 }
 
 async fn rejoin(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Rejoin>) -> Res {
     let user = auth(&app, &headers)?;
     let mut l = app.lobbies.lock().unwrap();
-    let (ticket, game) = l.rejoin(id, user.clone(), &clean(&b.version, 80)).map_err(bad)?;
+    let (ticket, game) = l.rejoin(id, user.clone(), &clean(&b.version, 80), b.relay_proto).map_err(bad)?;
     let mut detail = l.map.get(&id).unwrap().detail();
     drop(l);
     crate::more::rate_lobby(&app, &mut detail);
