@@ -196,15 +196,39 @@ pub fn stream(data: &[u8], from: usize) -> Stream {
     s
 }
 
+/// (2026-12-26) What a list says of a replay besides its name, from its header alone (the first part of the file will do):
+/// { map, build, players: [...], mods: ["name", ...] }. `build`: the Reforged build it was played on ("ui-95"), "" when
+/// it doesn't say (an older one, or another program's).
+pub fn about(data: &[u8]) -> Result<Value, String> {
+    let h = header(data)?;
+    Ok(json!({
+        "map": map_folder(&h.map), "build": build_of(&h.scenario),
+        "players": h.armies.iter().filter(|a| a.get("Civilian").and_then(Value::as_bool) != Some(true)).map(army_summary).collect::<Vec<_>>(),
+        "mods": mod_names(&h.mods),
+    }))
+}
+
+/// The build the engine wrote into the replay (ReforgedBuild, sim/replay.cpp WithBuildMark): a short plain word, or "".
+pub fn build_of(scenario: &Value) -> String {
+    scenario.get("ReforgedBuild").and_then(Value::as_str)
+        .filter(|b| b.len() <= 24 && b.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')).unwrap_or("").to_string()
+}
+
+/// The names of the replay's mods, 40 at most, each cut to 60 letters.
+pub fn mod_names(mods: &Value) -> Vec<String> {
+    list(mods).iter().filter_map(|m| m["name"].as_str()).map(|n| n.trim().chars().filter(|c| !c.is_control()).take(60).collect::<String>())
+        .filter(|n| !n.is_empty()).take(40).collect()
+}
+
 /// A short account of a replay for lists: { map (its folder), players: [{ name, faction, team, ai, human }], options,
-/// mods: [{ uid, name }], beats, minutes }.
+/// mods: [{ uid, name, version, ui_only }], beats, minutes }.
 pub fn summary(data: &[u8]) -> Result<Value, String> {
     let h = header(data)?;
     let st = stream(data, h.stream_offset);
     Ok(json!({
-        "map": map_folder(&h.map), "players": h.armies.iter().map(army_summary).collect::<Vec<_>>(),
+        "map": map_folder(&h.map), "build": build_of(&h.scenario), "players": h.armies.iter().map(army_summary).collect::<Vec<_>>(),
         "options": h.scenario.get("Options").cloned().unwrap_or(Value::Null),
-        "mods": list(&h.mods).iter().map(|m| json!({ "uid": m["uid"], "name": m["name"], "version": m["version"] })).collect::<Vec<_>>(),
+        "mods": list(&h.mods).iter().map(|m| json!({ "uid": m["uid"], "name": m["name"], "version": m["version"], "ui_only": m["ui_only"] == true })).collect::<Vec<_>>(),
         "beats": st.beats, "minutes": (st.beats as f64 / 600.0 * 10.0).round() / 10.0,
     }))
 }
@@ -309,6 +333,10 @@ mod tests {
         assert_eq!(s["map"], "SCMP_009");
         assert_eq!(s["players"][0]["name"], "Alice");
         assert_eq!(s["players"][0]["human"], true);
+        let a = about(&d).unwrap();
+        assert_eq!((&a["mods"], &a["build"], &a["map"]), (&json!(["A mod"]), &json!(""), &json!("SCMP_009")));
+        assert_eq!(build_of(&json!({ "ReforgedBuild": "ui-95" })), "ui-95");
+        assert_eq!(build_of(&json!({ "ReforgedBuild": "<b>x" })), "");
     }
 
     #[test]

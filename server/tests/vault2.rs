@@ -202,6 +202,7 @@ fn upload_needs_terms_and_rights_mods_read_their_info() {
     let it = &list["mods"][0];
     assert_eq!((it["uid"].as_str(), it["name"].as_str(), it["version_text"].as_str(), it["kind"].as_str()), (Some("11111111-aaaa-bbbb-cccc-000000000001"), Some("Cool_Mod Mod"), Some("1.2"), Some("mod")), "{}", it);
     assert_eq!(it["description"].as_str(), Some("does one"));
+    assert_eq!(it["ui_only"].as_bool(), Some(false), "(0.9.2) it changes the game: {}", it);
     assert_eq!(call("GET", &e.api("/api/v1/mods"), Some(&e.bob), None).1["mods"].as_array().unwrap().len(), 0, "waits for an admin");
     // the same uid and version again (other files): refused; a new version: taken
     let m1b = mod_zip("Cool_Mod", "11111111-aaaa-bbbb-cccc-000000000001", "1.2", "two");

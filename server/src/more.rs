@@ -751,6 +751,47 @@ pub fn backfill_replay_lengths(app: &App) {
     }
 }
 
+/// (0.9.2) What a replay's file says for the list, as it is kept: its mods by name and its build. A file that can't be
+/// read: "{}", so that it isn't read again at every start.
+pub fn about_text(bytes: &[u8]) -> String {
+    match sc64_replay::header(bytes) {
+        Ok(h) => json!({ "mods": sc64_replay::mod_names(&h.mods), "build": sc64_replay::build_of(&h.scenario) }).to_string(),
+        Err(_) => "{}".into(),
+    }
+}
+
+/// (0.9.2) The vault's older replays and mods read once for what the lists now say (a replay's mods, a mod's kind), on a
+/// thread of its own, one file at a time and the database held only to write, so that a start isn't kept waiting.
+pub fn backfill_lists(app: std::sync::Arc<App>) {
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let (replays, mods) = {
+            let db = app.db.lock().unwrap();
+            (db.replays_without_about(), db.mods_without_kind())
+        };
+        let (mut r_done, mut m_done) = (0, 0);
+        for id in replays {
+            let mut head = Vec::new();
+            let Ok(f) = std::fs::File::open(app.data.join("replays").join(format!("{}.SCFAReplay", id))) else { continue };
+            if f.take(4 * 1024 * 1024).read_to_end(&mut head).is_ok() {
+                let text = about_text(&head);
+                app.db.lock().unwrap().set_replay_about(id, &text);
+                r_done += 1;
+            }
+        }
+        for (id, folder) in mods {
+            if let Some(text) = crate::zipfile::read_one(&app.data.join("maps").join(format!("{}.zip", id)), &format!("{}/mod_info.lua", folder)) {
+                let ui = crate::community::says_ui_only(&crate::community::parse_mod_info(&text));
+                app.db.lock().unwrap().set_ui_only(id, ui);
+                m_done += 1;
+            }
+        }
+        if r_done + m_done > 0 {
+            println!("sc64-server: {} older replays given their mods, {} older mods their kind", r_done, m_done);
+        }
+    });
+}
+
 /// A signed-in call: who is online, and (every five minutes at most) their last visit kept.
 pub fn heard_from(app: &App, user_id: i64) {
     let first_in_a_while = {

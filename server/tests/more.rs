@@ -180,12 +180,23 @@ fn ratings_history_live_vault_moderation() {
     let (_, live) = call("GET", &api("/api/v1/live"), Some(&dave), None);
     assert_eq!((live["live"][0]["game"].as_str(), live["live"][0]["watchable"].as_bool()), (Some(game.as_str()), Some(false)));
     std::thread::sleep(Duration::from_millis(1100));
+    // (0.9.2, [headorder]: 60 bytes are not its whole head: nothing a watcher could open, so nothing is given yet)
+    let head = sc64_replay::header(&rep).unwrap().stream_offset;
+    assert!(60 < head && head < rep.len());
     let (bytes, total, ended) = get_bytes(&api(&format!("/api/v1/live/{}?from=0", game)), &dave);
-    assert_eq!((bytes.as_slice(), total.as_str(), ended.as_str()), (&rep[..60], "60", "0"));
-    call_bytes("POST", &api(&format!("/api/v1/live/{}?offset=60&end=1", game)), &alice, &rep[60..]);
+    assert_eq!((bytes.as_slice(), total.as_str(), ended.as_str()), (&rep[..0], "0", "0"));
+    let (_, live) = call("GET", &api("/api/v1/live"), Some(&dave), None);
+    assert_eq!(live["live"][0]["watchable"].as_bool(), Some(false));
+    call_bytes("POST", &api(&format!("/api/v1/live/{}?offset=60", game)), &alice, &rep[60..head]);
     std::thread::sleep(Duration::from_millis(1100));
-    let (bytes, _, ended) = get_bytes(&api(&format!("/api/v1/live/{}?from=60", game)), &dave);
-    assert_eq!((bytes.as_slice(), ended.as_str()), (&rep[60..], "1"));
+    let (bytes, total, ended) = get_bytes(&api(&format!("/api/v1/live/{}?from=0", game)), &dave);
+    assert_eq!((bytes.as_slice(), total, ended.as_str()), (&rep[..head], head.to_string(), "0"));
+    let (_, live) = call("GET", &api("/api/v1/live"), Some(&dave), None);
+    assert_eq!(live["live"][0]["watchable"].as_bool(), Some(true));
+    call_bytes("POST", &api(&format!("/api/v1/live/{}?offset={}&end=1", game, head)), &alice, &rep[head..]);
+    std::thread::sleep(Duration::from_millis(1100));
+    let (bytes, _, ended) = get_bytes(&api(&format!("/api/v1/live/{}?from={}", game, head)), &dave);
+    assert_eq!((bytes.as_slice(), ended.as_str()), (&rep[head..], "1"));
 
     // the result: one report waits for the other; a stranger's is refused
     let results = json!([{ "army": 2, "result": "defeat", "seq": 1, "name": "Bob" }, { "army": 1, "result": "victory", "seq": 2, "name": "Alice" }]);

@@ -84,7 +84,11 @@ fn replay(beats: u32) -> Vec<u8> {
     };
     let mut d = Vec::new();
     d.extend_from_slice(b"Supreme Commander v1.50.3840\0\r\n\0Replay v1.9\r\n/maps/SCMP_009/SCMP_009.scmap\0\r\n\x1a\0");
-    for blob in [vec![4u8, 5], vec![4u8, 5]] {
+    // (0.9.2: one mod by name, and the build as the engine marks it, the last entry of the scenario)
+    let n1 = [0u8, 0, 0, 0x80, 0x3f];
+    let mods: Vec<u8> = [&[4u8][..], &n1, &[4u8], &s("name"), &s("Test Mod"), &[5u8, 5]].concat();
+    let scen: Vec<u8> = [&[4u8][..], &s("ReforgedBuild"), &s("ui-95"), &[5u8]].concat();
+    for blob in [mods, scen] {
         d.extend_from_slice(&(blob.len() as u32).to_le_bytes());
         d.extend_from_slice(&blob);
     }
@@ -201,6 +205,24 @@ fn a_new_online_replay_is_public_unless_a_seated_player_opted_out() {
     let seen = online(&s, &dave, "");
     assert_eq!(ids(&seen), vec![rid], "{}", seen);
     assert_eq!((seen["replays"][0]["public"].as_bool(), seen["replays"][0]["mine"].as_bool(), seen["more"].as_bool()), (Some(true), Some(false), Some(false)));
+    // (0.9.2) who played with what rating (both new: the same), the mods, the build
+    let row = &seen["replays"][0];
+    assert_eq!((row["mods"].clone(), row["build"].as_str()), (json!(["Test Mod"]), Some("ui-95")), "{}", row);
+    let seats: Vec<(&str, bool)> = row["seats"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap(), x["rating"].is_i64())).collect();
+    assert_eq!(seats, vec![("Alice", true), ("Bob", true)], "{}", row);
+    // (rows an older server left unread are read from their files at the next start)
+    {
+        let c = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute("UPDATE replays SET about = ''", []).unwrap();
+        assert!(online(&s, &dave, "")["replays"][0]["mods"].is_null());
+        let again = start_in(s.data.clone());
+        let t = std::time::Instant::now();
+        while online(&again, &dave, "")["replays"][0]["mods"].is_null() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(online(&again, &dave, "")["replays"][0]["mods"], json!(["Test Mod"]));
+    }
     assert_eq!(file_status(&s, &dave, rid), 200, "a stranger downloads it");
     assert_eq!(online(&s, &bob, "")["replays"][0]["mine"].as_bool(), Some(true), "a seated player's own");
     // opting out later hides the earlier game: from a stranger, not from its players or an admin

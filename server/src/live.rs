@@ -3,7 +3,7 @@
 // it grows (the game writes every beat's orders as it goes); the server keeps the bytes in memory with when each part
 // came, and hands a watcher's launcher only what came longer ago than the delay. One player's file is the stream; if
 // that player leaves early, another player's launcher takes it over where it was, when its file starts with the same
-// bytes (a player's replay of the game is the game's, every player's alike).
+// bytes (a player's replay of the game is the game's, every player's alike but for the order in its head: `shared`).
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,38 @@ pub struct Stream {
 pub struct Live {
     pub streams: HashMap<String, Stream>,
     pub delay: Duration,
+}
+
+/// How far two players' replays of one game are the same. Byte by byte; but each player's game writes the tables in the
+/// replay's head (the lobby's options) in an order of its own, so two heads that say the same in the same length count
+/// as one. (0.9.2, [headorder]: without that a takeover cut the stream back to the first option the two wrote at
+/// another place, about 1,200 bytes: listed as watchable with a head nobody can open, and everything after it new, so
+/// that watchers stood still for the length of the delay.)
+fn shared(a: &[u8], b: &[u8]) -> usize {
+    let same = |x: &[u8], y: &[u8]| x.iter().zip(y.iter()).take_while(|(p, q)| p == q).count();
+    let plain = same(a, b);
+    if plain == a.len().min(b.len()) {
+        return plain;
+    }
+    match (sc64_replay::header(a), sc64_replay::header(b)) {
+        (Ok(x), Ok(y))
+            if plain < x.stream_offset
+                && x.stream_offset == y.stream_offset
+                && (&x.version, &x.replay_version, &x.map, &x.mods, &x.scenario) == (&y.version, &y.replay_version, &y.map, &y.mods, &y.scenario)
+                && (&x.sources, x.cheats, &x.armies, x.seed) == (&y.sources, y.cheats, &y.armies, y.seed) =>
+        {
+            x.stream_offset + same(&a[x.stream_offset..], &b[y.stream_offset..])
+        }
+        _ => plain,
+    }
+}
+
+/// `n`, or 0 when the first `n` bytes of a replay do not hold its whole head yet: nothing a watcher could open.
+fn opens(data: &[u8], n: usize) -> usize {
+    const START: &[u8] = b"Supreme Commander";
+    let d = &data[..n];
+    let k = n.min(START.len());
+    if d[..k] == START[..k] && sc64_replay::header(d).is_err() { 0 } else { n }
 }
 
 impl Default for Live {
@@ -74,9 +106,16 @@ impl Live {
             if offset != 0 {
                 return Err("send from 0".into());
             }
-            let common = s.data.iter().zip(bytes.iter()).take_while(|(a, b)| a == b).count();
+            let common = shared(&s.data, bytes);
+            // (0.9.2, [livemarks]: what the two share had come when the first part reaching that far came. That part's
+            // mark was dropped when it went past `common`, and until the delay was over again a new watcher was told
+            // that the game can't be watched yet.)
+            let shared_since = s.marks.iter().find(|(n, _)| *n >= common).map(|(_, t)| *t);
             s.data.truncate(common);
-            s.marks.retain(|(n, _)| *n <= common);
+            s.marks.retain(|(n, _)| *n < common);
+            if let Some(t) = shared_since.filter(|_| common > 0) {
+                s.marks.push((common, t));
+            }
             s.sender = user;
             s.ended = None;
         }
@@ -105,10 +144,10 @@ impl Live {
         let now = Instant::now();
         let ended_long_ago = s.ended.map_or(false, |t| now.duration_since(t) >= self.delay);
         if ended_long_ago {
-            return Some((s.data.len(), true));
+            return Some((opens(&s.data, s.data.len()), true));
         }
         let n = s.marks.iter().rev().find(|(_, t)| now.duration_since(*t) >= self.delay).map(|(n, _)| *n).unwrap_or(0);
-        Some((n, false))
+        Some((opens(&s.data, n), false))
     }
 
     /// The live games for the list: those that have bytes a watcher may have, or will soon (an ended one until its last
@@ -181,6 +220,78 @@ mod tests {
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(l.available("g"), Some((12, true)));
         assert_eq!((l.list()[0]["ended"].as_bool(), l.list()[0]["watchable"].as_bool()), (Some(true), Some(true)), "an ended game stays listed a while, all of it there");
+    }
+
+    #[test]
+    fn a_takeover_keeps_when_the_shared_part_came() {
+        let mut l = Live { delay: Duration::from_millis(200), ..Default::default() };
+        l.append("g", 1, 0, b"HEADER", false, about).unwrap();
+        l.append("g", 1, 6, b"abcdefgh", true, about).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(l.available("g"), Some((14, true)));
+        // (the other player's game goes on; their file so far is the same up to its tenth byte)
+        assert_eq!(l.append("g", 2, 0, b"HEADERabcdXY", false, about), Ok(12));
+        assert_eq!(l.available("g"), Some((10, false)), "the shared part came long ago: watchers keep it");
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(l.available("g"), Some((12, false)));
+        // (nothing shared: nothing to watch before its delay)
+        l.streams.get_mut("g").unwrap().ended = Some(Instant::now());
+        assert_eq!(l.append("g", 1, 0, b"other", false, about), Ok(5));
+        assert_eq!(l.available("g"), Some((0, false)));
+    }
+
+    // A replay's head with these options, in this order, then `stream`
+    fn replay(options: &[(&str, &str)], stream: &[u8]) -> Vec<u8> {
+        let mut table = vec![4u8];
+        for (k, v) in options {
+            for t in [k, v] {
+                table.push(1);
+                table.extend(t.as_bytes());
+                table.push(0);
+            }
+        }
+        table.push(5);
+        let mut d = b"Supreme Commander v1.50.3839\0\r\n\0Replay v1.9\r\n/maps/x/x.scmap\0\r\n\x1a\0".to_vec();
+        d.extend(2u32.to_le_bytes());
+        d.extend([4, 5]);
+        d.extend((table.len() as u32).to_le_bytes());
+        d.extend(&table);
+        d.extend([0, 0, 0]);
+        d.extend(777u32.to_le_bytes());
+        d.extend(stream);
+        d
+    }
+
+    #[test]
+    fn two_players_heads_in_another_order_are_one_game() {
+        let a = replay(&[("UnitCap", "1000"), ("Share", "all"), ("Speed", "normal")], b"beats-ALONE");
+        let b = replay(&[("Share", "all"), ("Speed", "normal"), ("UnitCap", "1000")], b"beats and more");
+        let head = sc64_replay::header(&a).unwrap().stream_offset;
+        assert_eq!(a[head..], b"beats-ALONE"[..]);
+        assert!(a.iter().zip(&b).take_while(|(x, y)| x == y).count() < head, "the two files differ in their heads");
+        assert_eq!(shared(&a, &b), head + 5);
+        let mut l = Live { delay: Duration::from_millis(200), ..Default::default() };
+        l.append("g", 1, 0, &a, true, about).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(l.append("g", 2, 0, &b, false, about), Ok(b.len()));
+        // (what the two share is still there for watchers at once, under the head they already have)
+        assert_eq!(l.available("g"), Some((head + 5, false)));
+        assert_eq!(l.streams["g"].data[..head], a[..head]);
+        assert_eq!(l.streams["g"].data[head..], b[head..]);
+        // (another game's option: not the same head)
+        let c = replay(&[("Share", "all"), ("Speed", "normal"), ("UnitCap", "1500")], b"beats and more");
+        assert!(shared(&a, &c) < head);
+    }
+
+    #[test]
+    fn a_head_not_whole_yet_is_not_watchable() {
+        let a = replay(&[("Share", "all")], b"beats");
+        let head = a.len() - 5;
+        let mut l = Live { delay: Duration::ZERO, ..Default::default() };
+        l.append("g", 1, 0, &a[..head - 1], false, about).unwrap();
+        assert_eq!((l.available("g"), l.list()[0]["watchable"].as_bool()), (Some((0, false)), Some(false)));
+        l.append("g", 1, head - 1, &a[head - 1..], false, about).unwrap();
+        assert_eq!((l.available("g"), l.list()[0]["watchable"].as_bool()), (Some((a.len(), false)), Some(true)));
     }
 
     #[test]

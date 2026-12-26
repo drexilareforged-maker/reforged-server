@@ -216,6 +216,12 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     add("maps", "orig_author", "TEXT NOT NULL DEFAULT ''")?;
     add("maps", "licence_name", "TEXT NOT NULL DEFAULT ''")?;
     add("maps", "source_url", "TEXT NOT NULL DEFAULT ''")?;
+    // (0.9.2) a mod that changes only the interface (1), one that changes the game (0), not known yet (-1)
+    add("maps", "ui_only", "INTEGER NOT NULL DEFAULT -1")?;
+    // (0.9.2) a replay's mods by name and the build it was played on, as JSON ('': not read yet), and what each player's
+    // rating was as the game began (NULL for games before 0.9.2: the rated ones have `before`)
+    add("replays", "about", "TEXT NOT NULL DEFAULT ''")?;
+    add("game_armies", "at_start", "INTEGER")?;
     // lookups by content hash, by mod uid and by folder
     conn.execute_batch("CREATE INDEX IF NOT EXISTS maps_content ON maps (content); CREATE INDEX IF NOT EXISTS maps_uid ON maps (uid); CREATE INDEX IF NOT EXISTS maps_folder ON maps (folder);")
         .map_err(|e| format!("cannot index the vault: {}", e))?;
@@ -478,8 +484,8 @@ impl Db {
         let id = self.conn.last_insert_rowid();
         for a in armies {
             let _ = self.conn.execute(
-                "INSERT INTO game_armies (game_id, army, user_id, name, ai, team, faction) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, a.army, a.user_id, a.name, a.ai, a.team, a.faction],
+                "INSERT INTO game_armies (game_id, army, user_id, name, ai, team, faction, at_start) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, a.army, a.user_id, a.name, a.ai, a.team, a.faction, a.user_id.map(|u| self.rating(u).0.shown())],
             );
         }
         Some(id)
@@ -654,6 +660,37 @@ impl Db {
         let _ = self.conn.execute("UPDATE replays SET beats = ?1 WHERE id = ?2", params![beats, id]);
     }
 
+    /// (0.9.2) What its file says of a replay: its mods and its build ({"mods": [...], "build": "ui-95"})
+    pub fn set_replay_about(&self, id: i64, about: &str) {
+        let _ = self.conn.execute("UPDATE replays SET about = ?1 WHERE id = ?2", params![about, id]);
+    }
+
+    /// (0.9.2) The replays and the mods whose files an older server had not read for that: the newest first
+    pub fn replays_without_about(&self) -> Vec<i64> {
+        let mut st = self.conn.prepare("SELECT id FROM replays WHERE about = '' ORDER BY id DESC").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().filter_map(Result::ok).collect()
+    }
+    pub fn mods_without_kind(&self) -> Vec<(i64, String)> {
+        let mut st = self.conn.prepare("SELECT id, folder FROM maps WHERE kind = 'mod' AND ui_only < 0 ORDER BY id DESC").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().filter_map(Result::ok).collect()
+    }
+    pub fn set_ui_only(&self, id: i64, ui_only: bool) {
+        let _ = self.conn.execute("UPDATE maps SET ui_only = ?1 WHERE id = ?2", params![ui_only as i64, id]);
+    }
+
+    /// (0.9.2) Who played an online game, for the replay list: each seat's name, AI, team and rating as the game began
+    fn seats_of(&self, game_id: i64) -> Value {
+        let mut st = self.conn.prepare("SELECT name, ai, team, COALESCE(before, at_start) FROM game_armies WHERE game_id = ?1 ORDER BY army").unwrap();
+        let seats: Vec<Value> = st
+            .query_map(params![game_id], |r| {
+                Ok(json!({ "name": r.get::<_, String>(0)?, "ai": r.get::<_, String>(1)?, "team": r.get::<_, i64>(2)?, "rating": r.get::<_, Option<i64>>(3)? }))
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        json!(seats)
+    }
+
     /// The replays with no length known yet (made by a server before 0.4.0): (id)
     pub fn replays_without_beats(&self) -> Vec<i64> {
         let mut st = self.conn.prepare("SELECT id FROM replays WHERE beats = 0").unwrap();
@@ -680,7 +717,7 @@ impl Db {
         let public = public_sql("?9");
         let order = if f.online { "r.created DESC, r.id DESC" } else { "r.id DESC" };
         let sql = format!(
-            "SELECT r.id, r.title, r.map, r.players, u.name, r.size, r.created, r.beats, r.game, g.id, g.rated, g.status, ({mine}) AS mine, ({public}) AS public
+            "SELECT r.id, r.title, r.map, r.players, u.name, r.size, r.created, r.beats, r.game, g.id, g.rated, g.status, ({mine}) AS mine, ({public}) AS public, r.about
              FROM replays r JOIN users u ON u.id = r.user_id LEFT JOIN games g ON g.game = r.game
              WHERE (?1 = '%%' OR r.title LIKE ?1 ESCAPE '\\' OR r.players LIKE ?1 ESCAPE '\\' OR r.map LIKE ?1 ESCAPE '\\')
                AND (?2 = '%%' OR (',' || r.players || ',') LIKE ?2 ESCAPE '\\' OR r.title LIKE ?2 ESCAPE '\\')
@@ -697,11 +734,12 @@ impl Db {
         let mut st = self.conn.prepare(&sql).unwrap();
         let since = at - f.days * 86400;
         let min_beats = (f.min_minutes * 600.0) as i64;
-        st.query_map(
+        let mut out: Vec<Value> = st.query_map(
             params![like(f.q), like(f.player), like(f.map), f.days, since, min_beats, f.limit, viewer.unwrap_or(0), at, f.offset.max(0), f.online as i64, f.since, f.until],
             |r| {
                 let beats: i64 = r.get(7)?;
-                Ok(json!({ "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "map": r.get::<_, String>(2)?, "players": r.get::<_, String>(3)?,
+                let about: Value = serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or(Value::Null);
+                Ok(json!({ "mods": about["mods"], "build": about["build"], "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "map": r.get::<_, String>(2)?, "players": r.get::<_, String>(3)?,
                            "uploader": r.get::<_, String>(4)?, "size": r.get::<_, i64>(5)?, "created": r.get::<_, i64>(6)?, "beats": beats,
                            "minutes": (beats as f64 / 60.0).round() / 10.0, "game": r.get::<_, Option<i64>>(9)?, "rated": r.get::<_, Option<i64>>(10)?.map(|x| x != 0),
                            "status": r.get::<_, Option<String>>(11)?, "mine": viewer.is_some() && r.get::<_, i64>(12)? != 0, "public": r.get::<_, i64>(13)? != 0 }))
@@ -709,7 +747,13 @@ impl Db {
         )
         .unwrap()
         .filter_map(Result::ok)
-        .collect()
+        .collect();
+        for v in out.iter_mut() {
+            if let Some(g) = v["game"].as_i64() {
+                v["seats"] = self.seats_of(g);
+            }
+        }
+        out
     }
 
     // --- the map vault ---
@@ -761,12 +805,14 @@ impl Db {
             "orig_author": r.get::<_, String>(29)?, "licence_name": r.get::<_, String>(30)?, "source_url": r.get::<_, String>(31)?,
             // (0.7.8) an admin's own addition with nothing to credit (credit=none): made here, by the team; the launcher says so
             "made_here": r.get::<_, i64>(32)? != 0 && r.get::<_, String>(29)?.is_empty() && r.get::<_, String>(31)?.is_empty(),
+            // (0.9.2) a mod's kind: true: the interface only, false: it changes the game, null: a map, or not known
+            "ui_only": match r.get::<_, i64>(33)? { 0 => json!(false), 1 => json!(true), _ => Value::Null },
         }))
     }
 
     pub(crate) const MAP_COLS: &'static str =
         "m.id, m.folder, m.name, m.author, m.description, m.players, m.size, m.version, u.name, m.permission, m.note, m.bytes, m.sha256, m.created, m.status, m.review, m.downloads, m.preview, m.uploader,
-         m.kind, m.uid, m.content, m.unpacked, m.files, m.licence, m.terms_version, m.terms_at, m.hidden_from, m.version_text, m.orig_author, m.licence_name, m.source_url, u.admin";
+         m.kind, m.uid, m.content, m.unpacked, m.files, m.licence, m.terms_version, m.terms_at, m.hidden_from, m.version_text, m.orig_author, m.licence_name, m.source_url, u.admin, m.ui_only";
 
     /// The vault's maps for `viewer`: the approved ones, and their own still waiting (every one for an admin, `all`).
     /// `q`: words in the name, author or folder.

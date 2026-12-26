@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "sc64-server"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "argon2",
  "axum",

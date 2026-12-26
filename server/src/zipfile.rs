@@ -190,6 +190,17 @@ pub fn look(f: &mut File, len: u64, max_unpacked: u64, want: Option<&str>, check
     })
 }
 
+/// (0.9.2) One small text file of a zip (1 MB at most), its name in any case; None when it isn't there or can't be read.
+pub fn read_one(path: &std::path::Path, name: &str) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let all = entries(&mut f, len).ok()?;
+    let e = all.iter().find(|e| e.name.eq_ignore_ascii_case(name) && e.usize_ <= 1024 * 1024)?;
+    let mut got: Vec<u8> = Vec::new();
+    unpack_entry(&mut f, len, e, &mut |b| got.extend_from_slice(b)).ok()?;
+    Some(String::from_utf8_lossy(&got).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

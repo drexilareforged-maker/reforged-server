@@ -70,6 +70,11 @@ fn forbidden(msg: &str) -> ApiError {
 
 // --- mod_info.lua: the few plain assignments a mod's list entry needs ---
 
+/// (0.9.2) Whether a mod_info.lua says that the mod changes only the interface (`ui_only = true`; a line without it: no)
+pub fn says_ui_only(m: &HashMap<String, String>) -> bool {
+    m.get("ui_only").map_or(false, |v| v.trim_end_matches([',', ';']).trim().eq_ignore_ascii_case("true"))
+}
+
 /// The top-level `key = value` lines of a mod_info.lua with a string (either quote, or [[long]]) or a plain word or
 /// number for a value. Anything cleverer is left unread (the fields are then empty, and the upload says so).
 pub fn parse_mod_info(text: &str) -> HashMap<String, String> {
@@ -280,6 +285,7 @@ async fn upload_checked(app: Arc<App>, headers: HeaderMap, q: HashMap<String, St
     let (content, unpacked) = (looked.content.clone(), looked.unpacked as i64);
     let (mut name, mut author, mut description, mut uid, mut version_text, mut version) =
         (get("name", 80), get("author", 60), get("description", 1000), String::new(), String::new(), num(&q, "version").max(1));
+    let mut ui_only = false;
     if kind == "mod" {
         let m = parse_mod_info(looked.wanted.as_deref().unwrap_or(""));
         let from = |k: &str, max: usize| clean(m.get(k).map(String::as_str).unwrap_or(""), max);
@@ -299,6 +305,7 @@ async fn upload_checked(app: Arc<App>, headers: HeaderMap, q: HashMap<String, St
         if !d.is_empty() {
             description = d;
         }
+        ui_only = says_ui_only(&m);
         let v = version_of(m.get("version").map(String::as_str).unwrap_or(""));
         version_text = v.0;
         version = v.1;
@@ -337,7 +344,11 @@ async fn upload_checked(app: Arc<App>, headers: HeaderMap, q: HashMap<String, St
             source_url: &source_url,
             status: if admin { "approved" } else { "pending" },
         };
-        db.add_item(&item).map_err(bad)?
+        let id = db.add_item(&item).map_err(bad)?;
+        if kind == "mod" {
+            db.set_ui_only(id, ui_only);
+        }
+        id
     };
     if let Err(e) = std::fs::rename(&part.path, dir.join(format!("{}.zip", id))) {
         let _ = app.db.lock().unwrap().set_map_status(id, "rejected", "not kept: the server couldn't write it");
@@ -872,6 +883,7 @@ mod tests {
         assert_eq!(m["author"], "Someone");
         assert_eq!(m["description"], "One Two");
         assert_eq!(m["ui_only"], "true");
+        assert!(says_ui_only(&m) && !says_ui_only(&parse_mod_info("ui_only = false")) && !says_ui_only(&parse_mod_info("name = 'x'")));
         assert_eq!(version_of("1.2"), ("1.2".to_string(), 1));
         assert_eq!(version_of("12"), ("12".to_string(), 12));
         assert_eq!(version_of(""), ("1".to_string(), 1));

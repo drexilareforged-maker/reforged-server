@@ -800,6 +800,7 @@ async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
         let beats = sc64_replay::header(&body).map(|h| sc64_replay::stream(&body, h.stream_offset).beats as i64).unwrap_or(0);
         let db = app.db.lock().unwrap();
         db.set_replay_beats(id, beats);
+        db.set_replay_about(id, &crate::more::about_text(&body));  // (0.9.2) its mods and its build
         if let Some(g) = &game {
             db.link_replay(g, id);
         }

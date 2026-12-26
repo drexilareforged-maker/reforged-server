@@ -166,6 +166,7 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
     // (0.9.0) the remote relays: read now, so that the first Launch knows them, and again every few seconds
     remote::refresh(&app);
     more::backfill_replay_lengths(&app);
+    more::backfill_lists(app.clone());  // (0.9.2)
     // (0.6.0) old replays let go, at the start and every six hours (src/safety.rs); (0.7.3) and the problem reports
     // older than problems::KEEP_DAYS days (so at least once a day)
     {
