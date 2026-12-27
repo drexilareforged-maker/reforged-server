@@ -19,6 +19,7 @@
 //   POST /api/v1/lobbies/{id}/launch  {rev}             (the host) every member's launcher starts its game
 //   POST /api/v1/lobbies/{id}/cancel  {why}             a member's game can't start the battle: back to the lobby
 //   POST /api/v1/lobbies/{id}/kick    {user, reason?}   (the host; U1: the reason told to the one sent away)
+//   POST /api/v1/lobbies/{id}/vote    {start: bool} or {out: user, on: bool}   (0.9.3) in a lobby that starts by itself (auto.rs)
 //   A saved online game resumed (task F): POST /api/v1/lobbies with {mode: 2, resume: {name, sha256, bytes, map, seats,
 //   ...}}; then
 //   POST /api/v1/lobbies/{id}/save    the save's bytes  (the host) its SHA-256 must be the resume's
@@ -26,7 +27,9 @@
 //   GET  /api/v1/lobbies/{id}/events?after=N&wait=S      the events after N, waiting up to S seconds (at most 25) for one
 //   GET  /api/v1/replays?limit=N                         the vault's newest replays
 //        (0.8.1) &scope=online&offset=N&since=T&until=T   the online games' replays: the caller's own and the public ones
-//   GET/PUT /api/v1/me/settings {share_replays}          (0.8.1) the account's choice to share its online games' replays
+//   GET  /api/v1/replays/{id}/about                      (0.9.4) what its file says: options, mods, armies
+//   GET/PUT /api/v1/me/settings {share_replays, country}  (0.8.1) the account's choice to share its online games' replays;
+//                                                        (0.9.4) the flag it shows: two letters, "" none, null not said yet
 //        and live watching with every signed-in player (on by default)
 //   POST /api/v1/replays?title=..&map=..&players=..      a replay file as the body (an FA replay, 32 MB at most);
 //        or ?game=<a lobby's game id>                    an online game's, from one of its players: one kept a game
@@ -94,6 +97,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/lobbies/{id}/draw", post(draw))
         .route("/api/v1/lobbies/{id}/cancel", post(cancel))
         .route("/api/v1/lobbies/{id}/kick", post(kick))
+        .route("/api/v1/lobbies/{id}/vote", post(vote))
         .route("/api/v1/lobbies/{id}/save", get(lobby_save).post(lobby_save_upload))
         .route("/api/v1/lobbies/{id}/events", get(events))
         .route("/api/v1/lobbies/{id}/relay", get(game_relay))
@@ -101,6 +105,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/lobbies/{id}/view", get(lobby_view))
         .route("/api/v1/replays", get(replays).post(upload_replay))
         .route("/api/v1/replays/{id}/file", get(replay_file))
+        .route("/api/v1/replays/{id}/about", get(replay_about))
         .route("/api/v1/me/settings", get(my_settings).put(set_my_settings).post(set_my_settings))
         .route("/api/v1/updates", get(updates))
         .route("/files/{name}", get(file));
@@ -325,9 +330,12 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
                     "notice": crate::more::notice_json(&app) })))
 }
 
-async fn list(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+async fn list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
     let user = auth(&app, &headers)?;
-    let seated = app.lobbies.lock().unwrap().list_seated();
+    // (0.9.3: the lobbies that start by themselves only for a launcher that asks for them, `auto=1`: one before 0.23.13 doesn't know them)
+    let auto = q.get("auto").map_or(false, |v| v == "1");
+    let mut seated = app.lobbies.lock().unwrap().list_seated();
+    seated.retain(|(v, _)| auto || v["auto"] != true);
     let (mut list, seats): (Vec<Value>, Vec<Vec<i64>>) = seated.into_iter().unzip();
     crate::more::rate_list(&app, &mut list);
     // (0.7.1) the average rating of the players in its starts, for the list's cards and its sort
@@ -356,6 +364,9 @@ async fn lobby_view(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
                     let (r, rated) = db.rating(u);
                     x["rating"] = json!(r.shown());
                     x["rated"] = json!(rated);
+                    if let Some(c) = db.country(u).filter(|c| !c.is_empty()) {
+                        x["country"] = json!(c);
+                    }
                 }
                 let f = x["name"].as_str().map_or(false, |n| friends.contains(&n.to_ascii_lowercase()));
                 x["friend"] = json!(f);
@@ -587,6 +598,13 @@ async fn kick(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u6
     Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
 }
 
+// (0.9.3) A vote in a lobby that starts by itself: begin with fewer players, or one of them out
+async fn vote(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(op): Json<Value>) -> Res {
+    let user = auth(&app, &headers)?;
+    app.lobbies.lock().unwrap().vote(id, user.id, &op).map_err(bad)?;
+    Ok(Json(json!({ "lobby": lobby_now(&app, id) })))
+}
+
 async fn leave(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>) -> Res {
     let user = auth(&app, &headers)?;
     app.lobbies.lock().unwrap().leave(id, user.id);
@@ -623,6 +641,7 @@ async fn events(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<
                 // (U1, 2026-12-11) one the host sent away is told so, with the host's reason; the words a launcher
                 // before it looks for ("aren't in that lobby") stay first
                 let why = match l.kicked_from(id, user.id) {
+                    Some(r) if r == crate::auto::VOTED_OUT || r == crate::auto::NOT_READY => format!("You aren't in that lobby: {}", r),
                     Some(r) if r.is_empty() => "You aren't in that lobby: the host removed you.".to_string(),
                     Some(r) => format!("You aren't in that lobby: the host removed you. Their reason: {}", r),
                     None => "You aren't in that lobby.".to_string(),
@@ -729,13 +748,14 @@ async fn my_settings(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
     if too_many(&app, &format!("settings-get:{}", user.id), 120) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
-    let on = app.db.lock().unwrap().share_replays(user.id);
-    Ok(Json(json!({ "share_replays": on })))
+    let db = app.db.lock().unwrap();
+    Ok(Json(json!({ "share_replays": db.share_replays(user.id), "country": db.country(user.id) })))
 }
 
 #[derive(Deserialize)]
 struct MySettings {
-    share_replays: bool,
+    share_replays: Option<bool>,
+    country: Option<String>,
 }
 
 async fn set_my_settings(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<MySettings>) -> Res {
@@ -743,8 +763,20 @@ async fn set_my_settings(State(app): State<Arc<App>>, headers: HeaderMap, Json(b
     if too_many(&app, &format!("settings-set:{}", user.id), 20) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
-    app.db.lock().unwrap().set_share_replays(user.id, b.share_replays);
-    Ok(Json(json!({ "share_replays": b.share_replays })))
+    // (0.9.4: either or both; what is not named stays)
+    if b.share_replays.is_none() && b.country.is_none() {
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "No setting named.".into()));
+    }
+    let db = app.db.lock().unwrap();
+    if let Some(c) = &b.country {
+        if !db.set_country(user.id, c) {
+            return Err(bad("A country is two letters, or none."));
+        }
+    }
+    if let Some(on) = b.share_replays {
+        db.set_share_replays(user.id, on);
+    }
+    Ok(Json(json!({ "share_replays": db.share_replays(user.id), "country": db.country(user.id) })))
 }
 
 async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
@@ -835,6 +867,33 @@ async fn replay_file(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
         Body::from(bytes),
     )
         .into_response())
+}
+
+/// (0.9.4) What a replay's file says of its game, for the launcher's window on one replay: its options, the mods with their
+/// versions, each army's start and colour. For whoever may take the file; its first part is read, not the whole of it.
+async fn replay_about(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Res {
+    let me = auth(&app, &headers)?;
+    if too_many(&app, &format!("replay-about:{}", me.id), 240) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
+    }
+    let none = || ApiError(StatusCode::NOT_FOUND, "No such replay.".into());
+    {
+        let db = app.db.lock().unwrap();
+        if !(db.is_admin(me.id) || db.can_take_replay(id, me.id)) {
+            return Err(none());
+        }
+    }
+    let mut head = Vec::new();
+    let file = std::fs::File::open(app.data.join("replays").join(format!("{}.SCFAReplay", id))).map_err(|_| none())?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 4 * 1024 * 1024), &mut head).map_err(|_| none())?;
+    let mut v = sc64_replay::summary(&head).map_err(|_| bad("That replay can't be read."))?;
+    // (the length counted here is the first part's alone: the list has the whole one's)
+    if let Some(o) = v.as_object_mut() {
+        o.remove("beats");
+        o.remove("minutes");
+    }
+    v["id"] = json!(id);
+    Ok(Json(v))
 }
 
 async fn updates(State(app): State<Arc<App>>) -> Res {

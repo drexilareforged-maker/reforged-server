@@ -387,3 +387,35 @@ fn launch_stats_twice(s: &Server, p: &Players, first: &[Value], then: &[Value]) 
     launch_now(s, p, id);
     id
 }
+
+/// (0.9.4) The lobby shows each member's trip to the relay the game would take, not always to the main one: three players near
+/// Moscow see 20 to 40 ms, not the 150 to 200 to the main relay; a far one who joins turns it back; the start keeps it.
+#[test]
+fn the_lobby_shows_the_pings_of_the_relay_its_game_takes() {
+    let s = start("relay2shown", free_udp());
+    let node = relay_node(&s);
+    let p = players(&s, 3, "Sh");
+    let id = launch_open(&s, &p);
+    let say = |i: usize, st: Value| assert_eq!(call("POST", &format!("{}/api/v1/lobbies/{}/me", s.base, id), Some(&p.tokens[i]), Some(json!({ "stats": st }))).0, 200);
+    let look = || -> (String, Vec<Option<u64>>) {
+        let (_, ev) = call("GET", &format!("{}/api/v1/lobbies/{}/events?after=0&wait=0", s.base, id), Some(&p.tokens[0]), None);
+        let l = &ev["lobby"];
+        (l["relay"].as_str().unwrap().to_string(), l["members"].as_array().unwrap().iter().map(|m| m["ping"].as_u64()).collect())
+    };
+    assert_eq!(look(), ("main".into(), vec![None, None, None]), "nobody has said anything yet");
+    // the host alone has said its pings: shown to the relay beside them, once the server knows that it is up (its regular look)
+    say(0, new_stats(180, 25));
+    wait_for("the relay beside the host", 40, || look() == ("moscow".into(), vec![Some(25), None, None]));
+    say(1, new_stats(200, 40));
+    assert_eq!(look(), ("moscow".into(), vec![Some(25), Some(40), None]));
+    // a third far from it: the game would go over the main relay, and so do the pings shown
+    say(2, new_stats(20, 420));
+    assert_eq!(look(), ("main".into(), vec![Some(180), Some(200), Some(20)]));
+    // they leave: back to the near one
+    assert_eq!(call("POST", &format!("{}/api/v1/lobbies/{}/leave", s.base, id), Some(&p.tokens[2]), None).0, 200);
+    wait_for("the near relay again", 20, || look() == ("moscow".into(), vec![Some(25), Some(40)]));
+    // an old launcher's ping is to the main relay, and with it in the game that is where the game goes
+    say(1, json!({ "cpu": 1000, "ping": 190, "launcher": "0.23.6", "relay_proto": 0 }));
+    assert_eq!(look(), ("main".into(), vec![Some(180), Some(190)]));
+    drop(node);
+}

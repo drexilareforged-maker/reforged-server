@@ -270,12 +270,16 @@ async fn friends(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
         .into_iter()
         .map(|(id, name, last_seen)| {
             let (r, rated) = app.db.lock().unwrap().rating(id);
+            let country = app.db.lock().unwrap().country(id).filter(|c| !c.is_empty());
             let mut v = presence(&app, id);
             v["id"] = json!(id);
             v["name"] = json!(name);
             v["last_seen"] = json!(last_seen);
             v["rating"] = json!(r.shown());
             v["rated"] = json!(rated);
+            if let Some(c) = country {
+                v["country"] = json!(c);
+            }
             v
         })
         .collect();

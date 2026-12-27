@@ -325,6 +325,26 @@ impl Setup {
         self.rev += 1;
     }
 
+    /// (0.9.3) A new member of a lobby of the server's (auto.rs): an open start of the team with the fewest players.
+    pub fn add_member_evenly(&mut self, user: i64, faction: u32) {
+        let players = |t: u32| self.slots.iter().filter(|s| s.team == t && matches!(s.kind, Kind::Player | Kind::Ai)).count();
+        let best = (0..self.slots.len()).filter(|i| self.slots[*i].kind == Kind::Open).min_by_key(|i| players(self.slots[*i].team));
+        self.add_member(user, faction);
+        if let (Some(b), Some(i)) = (best, self.slot_of(user)) {
+            if b != i {
+                let spot = self.slots[b].spot;
+                let _ = self.member_change(user, &serde_json::json!({ "slot": spot }));
+            }
+        }
+    }
+
+    /// (0.9.3) The teams of a lobby whose starts have theirs: a player who changes starts changes teams.
+    pub fn teams_by_start(&mut self, teams: &[u32]) {
+        for (s, t) in self.slots.iter_mut().zip(teams) {
+            s.team = *t;
+        }
+    }
+
     /// A member gone: their start is open again.
     pub fn remove_member(&mut self, user: i64) {
         if let Some(i) = self.slot_of(user) {

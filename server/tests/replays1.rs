@@ -210,6 +210,17 @@ fn a_new_online_replay_is_public_unless_a_seated_player_opted_out() {
     assert_eq!((row["mods"].clone(), row["build"].as_str()), (json!(["Test Mod"]), Some("ui-95")), "{}", row);
     let seats: Vec<(&str, bool)> = row["seats"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap(), x["rating"].is_i64())).collect();
     assert_eq!(seats, vec![("Alice", true), ("Bob", true)], "{}", row);
+    // (0.9.4) and each seat's faction, how it ended and their flag (none said here)
+    for x in row["seats"].as_array().unwrap() {
+        assert!(x["faction"].is_i64() && x["result"].is_string() && x["country"] == "", "{}", x);
+    }
+    assert!(row["started"].as_i64().unwrap() > 0 && row.get("ended").is_some(), "{}", row);
+    // (0.9.4) the window on one replay: its options, mods and armies, for whoever may take the file
+    let (st, a) = call("GET", &api(&format!("/api/v1/replays/{}/about", rid)), Some(&dave.token), None);
+    assert_eq!((st, a["build"].as_str(), a["mods"][0]["name"].as_str(), a.get("minutes")), (200, Some("ui-95"), Some("Test Mod"), None), "{}", a);
+    assert!(a.get("options").is_some() && a["players"][0]["name"] == "Alice", "{}", a);
+    assert_eq!(call("GET", &api("/api/v1/replays/999999/about"), Some(&dave.token), None).0, 404);
+    assert_eq!(call("GET", &api(&format!("/api/v1/replays/{}/about", rid)), None, None).0, 401);
     // (rows an older server left unread are read from their files at the next start)
     {
         let c = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();

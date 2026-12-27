@@ -185,6 +185,10 @@ pub fn rate_lobby(app: &App, v: &mut Value) {
                 m["rated"] = json!(rated);
                 m["mu"] = json!(r.mu.round());
                 m["sigma"] = json!(r.sigma.round());
+                // (0.9.4) the flag they chose to show, if any
+                if let Some(c) = db.country(id).filter(|c| !c.is_empty()) {
+                    m["country"] = json!(c);
+                }
             }
         }
     }
@@ -211,6 +215,9 @@ pub fn rate_list(app: &App, list: &mut [Value]) {
             let (r, rated) = db.rating(u.id);
             x["host_rating"] = json!(r.shown());
             x["host_rated"] = json!(rated);
+            if let Some(c) = db.country(u.id).filter(|c| !c.is_empty()) {
+                x["host_country"] = json!(c);
+            }
         }
     }
 }

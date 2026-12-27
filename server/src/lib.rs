@@ -2,6 +2,7 @@
 // 0.4.0 (2026-12-01): more.rs (players, ratings, the match history, live replays, the map vault, reports and admins,
 // the notice before maintenance, the status page), with records.rs, games.rs, ratings.rs, live.rs and vault.rs.
 pub mod api;
+pub mod auto;
 pub mod chat;
 pub mod community;
 pub mod db;
@@ -208,6 +209,30 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
                 if beat % 12 == 0 {
                     more::sweep_minute(&app);
                 }
+            }
+        });
+    }
+    {
+        // (0.9.3) the lobbies that start by themselves (auto.rs), once a second; their list read again when its file changes
+        let app = app.clone();
+        tokio::spawn(async move {
+            let path = app.data.join("auto-lobbies.json");
+            let (mut plans, mut seen) = (Vec::new(), None);
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if stamp != seen {
+                    seen = stamp;
+                    plans = match std::fs::read_to_string(&path) {
+                        Ok(t) => auto::plans(&t).unwrap_or_else(|e| {
+                            println!("sc64-server: auto-lobbies.json left out: {}", e);
+                            Vec::new()
+                        }),
+                        Err(_) => Vec::new(),
+                    };
+                    println!("sc64-server: {} lobbies start by themselves", plans.len());
+                }
+                auto::beat(&mut app.lobbies.lock().unwrap(), &plans, std::time::Instant::now());
             }
         });
     }

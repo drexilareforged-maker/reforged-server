@@ -197,6 +197,8 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         ))
         .map_err(|e| format!("cannot add replays.public_from: {}", e))?;
     }
+    // (0.9.4) the country whose flag a player chose to show: two letters, '' for none, NULL while they have not said
+    add("users", "country", "TEXT")?;
     add("users", "reset_hash", "TEXT NOT NULL DEFAULT ''")?;
     add("users", "reset_until", "INTEGER NOT NULL DEFAULT 0")?;
     conn.execute_batch(SCHEMA).map_err(|e| format!("cannot set up the tables: {}", e))?;
@@ -423,7 +425,7 @@ impl Db {
                 "SELECT u.id, u.name, u.mu, u.sigma, u.rated,
                    (SELECT COUNT(*) FROM game_armies x JOIN games g ON g.id = x.game_id WHERE x.user_id = u.id AND g.status = 'done'),
                    (SELECT COUNT(*) FROM game_armies x JOIN games g ON g.id = x.game_id WHERE x.user_id = u.id AND g.status = 'done' AND x.result = 'victory'),
-                   u.last_seen
+                   u.last_seen, COALESCE(u.country, '')
                  FROM users u WHERE u.banned = 0 AND (?1 = '%' AND u.rated > 0 OR ?1 != '%' AND u.name LIKE ?1 ESCAPE '\\')
                  ORDER BY (u.mu - 3 * u.sigma) DESC, u.name LIMIT ?2",
             )
@@ -431,7 +433,7 @@ impl Db {
         st.query_map(params![like, limit], |r| {
             let rating = Rating { mu: r.get(2)?, sigma: r.get(3)? };
             Ok(json!({ "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "rating": rating.shown(), "rated": r.get::<_, i64>(4)?,
-                       "games": r.get::<_, i64>(5)?, "wins": r.get::<_, i64>(6)?, "last_seen": r.get::<_, i64>(7)? }))
+                       "games": r.get::<_, i64>(5)?, "wins": r.get::<_, i64>(6)?, "last_seen": r.get::<_, i64>(7)?, "country": r.get::<_, String>(8)? }))
         })
         .unwrap()
         .filter_map(Result::ok)
@@ -465,7 +467,7 @@ impl Db {
             "id": id, "name": name, "created": created, "last_seen": last_seen, "rating": rating.shown(), "mu": mu.round(), "sigma": sigma.round(), "rated": rated,
             "games": count(""), "wins": count("AND x.result = 'victory'"), "losses": count("AND x.result = 'defeat'"), "draws": count("AND x.result = 'draw'"),
             "rated_wins": count("AND g.rated = 1 AND x.result = 'victory'"), "factions": factions, "admin": admin != 0,
-            "muted": muted_until > now(), "muted_until": muted_until, "banned": banned != 0 || ban_until > now(),
+            "country": self.country(id).unwrap_or_default(), "muted": muted_until > now(), "muted_until": muted_until, "banned": banned != 0 || ban_until > now(),
         }))
     }
 
@@ -620,6 +622,20 @@ impl Db {
         self.conn.query_row("SELECT share_replays FROM users WHERE id = ?1", params![user_id], |r| r.get::<_, i64>(0)).map(|v| v != 0).unwrap_or(true)
     }
 
+    /// (0.9.4) The flag a player chose to show (never told from their address): None while they have not said, "" for none
+    pub fn country(&self, user_id: i64) -> Option<String> {
+        self.conn.query_row("SELECT country FROM users WHERE id = ?1", params![user_id], |r| r.get::<_, Option<String>>(0)).ok().flatten()
+    }
+
+    /// Two letters of a country, or "" for no flag; anything else is refused
+    pub fn set_country(&self, user_id: i64, country: &str) -> bool {
+        let c = country.trim().to_ascii_lowercase();
+        if !(c.is_empty() || (c.len() == 2 && c.bytes().all(|b| b.is_ascii_lowercase()))) {
+            return false;
+        }
+        self.conn.execute("UPDATE users SET country = ?1 WHERE id = ?2", params![c, user_id]).is_ok()
+    }
+
     pub fn set_share_replays(&self, user_id: i64, on: bool) {
         let _ = self.conn.execute("UPDATE users SET share_replays = ?1 WHERE id = ?2", params![on as i64, user_id]);
     }
@@ -680,10 +696,15 @@ impl Db {
 
     /// (0.9.2) Who played an online game, for the replay list: each seat's name, AI, team and rating as the game began
     fn seats_of(&self, game_id: i64) -> Value {
-        let mut st = self.conn.prepare("SELECT name, ai, team, COALESCE(before, at_start) FROM game_armies WHERE game_id = ?1 ORDER BY army").unwrap();
+        // (0.9.4: and each seat's faction, how it ended for them and the flag they show, for the replay cards)
+        let mut st = self
+            .conn
+            .prepare("SELECT x.name, x.ai, x.team, COALESCE(x.before, x.at_start), x.faction, x.result, COALESCE(u.country, '') FROM game_armies x LEFT JOIN users u ON u.id = x.user_id WHERE x.game_id = ?1 ORDER BY x.army")
+            .unwrap();
         let seats: Vec<Value> = st
             .query_map(params![game_id], |r| {
-                Ok(json!({ "name": r.get::<_, String>(0)?, "ai": r.get::<_, String>(1)?, "team": r.get::<_, i64>(2)?, "rating": r.get::<_, Option<i64>>(3)? }))
+                Ok(json!({ "name": r.get::<_, String>(0)?, "ai": r.get::<_, String>(1)?, "team": r.get::<_, i64>(2)?, "rating": r.get::<_, Option<i64>>(3)?,
+                           "faction": r.get::<_, i64>(4)?, "result": r.get::<_, String>(5)?, "country": r.get::<_, String>(6)? }))
             })
             .unwrap()
             .filter_map(Result::ok)
@@ -717,7 +738,7 @@ impl Db {
         let public = public_sql("?9");
         let order = if f.online { "r.created DESC, r.id DESC" } else { "r.id DESC" };
         let sql = format!(
-            "SELECT r.id, r.title, r.map, r.players, u.name, r.size, r.created, r.beats, r.game, g.id, g.rated, g.status, ({mine}) AS mine, ({public}) AS public, r.about
+            "SELECT r.id, r.title, r.map, r.players, u.name, r.size, r.created, r.beats, r.game, g.id, g.rated, g.status, ({mine}) AS mine, ({public}) AS public, r.about, g.started, g.ended
              FROM replays r JOIN users u ON u.id = r.user_id LEFT JOIN games g ON g.game = r.game
              WHERE (?1 = '%%' OR r.title LIKE ?1 ESCAPE '\\' OR r.players LIKE ?1 ESCAPE '\\' OR r.map LIKE ?1 ESCAPE '\\')
                AND (?2 = '%%' OR (',' || r.players || ',') LIKE ?2 ESCAPE '\\' OR r.title LIKE ?2 ESCAPE '\\')
@@ -739,7 +760,7 @@ impl Db {
             |r| {
                 let beats: i64 = r.get(7)?;
                 let about: Value = serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or(Value::Null);
-                Ok(json!({ "mods": about["mods"], "build": about["build"], "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "map": r.get::<_, String>(2)?, "players": r.get::<_, String>(3)?,
+                Ok(json!({ "started": r.get::<_, Option<i64>>(15)?, "ended": r.get::<_, Option<i64>>(16)?, "mods": about["mods"], "build": about["build"], "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "map": r.get::<_, String>(2)?, "players": r.get::<_, String>(3)?,
                            "uploader": r.get::<_, String>(4)?, "size": r.get::<_, i64>(5)?, "created": r.get::<_, i64>(6)?, "beats": beats,
                            "minutes": (beats as f64 / 60.0).round() / 10.0, "game": r.get::<_, Option<i64>>(9)?, "rated": r.get::<_, Option<i64>>(10)?.map(|x| x != 0),
                            "status": r.get::<_, Option<String>>(11)?, "mine": viewer.is_some() && r.get::<_, i64>(12)? != 0, "public": r.get::<_, i64>(13)? != 0 }))
