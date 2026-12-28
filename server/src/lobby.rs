@@ -571,6 +571,11 @@ impl Lobbies {
         let mut ended = None;
         auto::left(l, user_id);
         let own = l.auto.is_some() && !l.in_game;  // (0.9.3: the server's own lobby stays, whoever leaves it)
+        if own && l.members.is_empty() {
+            // (2026-12-28, a player: two empty lobbies still said "Build ui-100" three updates later, and every newer launcher warned
+            // before joining. An empty one has no version: the next player brings theirs, see join)
+            l.version.clear();
+        }
         if l.starting && !l.in_game && (user_id != l.host || own) {
             if own {
                 l.host = 0;

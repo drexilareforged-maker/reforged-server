@@ -250,6 +250,7 @@ mod tests {
         ls.leave(id, 1);
         ls.sweep();
         assert!(!ls.map[&id].closed);
+        assert_eq!(ls.map[&id].version, "", "an empty lobby shows no version: nobody is warned of an old one");
         // (an emptied lobby takes the next player's game version)
         ls.join(id, u(2), MODE_LAUNCHER, "ui-100", 1).unwrap();
         assert_eq!(ls.map[&id].version, "ui-100");

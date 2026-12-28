@@ -4,8 +4,8 @@ f22bfd4676478cf70e13f71b103debb031754c2fd1a1c00073470eb97e5057db          80  .g
 931de6b273b1172623b714ffa0dd80a3201e8f17d82f3915955bfe372312393d        1086  LICENSE
 6c31b68e275b72ad559da55d8fa76c41a33c85e3c443b66a991a09d59cc6a764        1165  server/src/words.txt
 5b8292b07c9cd89f6a2d2c4e59762f3d4b6ade18badc0641772823bf59a32484        2642  shared/sc64-replay/Cargo.lock
-1b21848cd68bb9f6edb7b35cf334a80a3171d77e633b4ee9c29fd1e004f80dda        3084  server/Cargo.toml
 1929a80671efcea557aac128f1bab7a2d8da92884e8cae53acf0c40fbda5c007        3121  server/setup.sh
+fcac736f40629477a19ba9a1e91f59f4cd94fdb6122ed898dcd0e9ec829313a0        3233  server/Cargo.toml
 695787bcb4d0b692e6041eca154389104336b52663da04f80edebae5f6d46013        4607  server/tests/delay_u8.rs
 d2df4f872d536debdebb1c242c3e80656888cbfaf38507d5cf65c55766327a53        5176  server/src/ratings.rs
 ad32b2ddd4767ce6a47cf94a1ab0ccf4926fbfe86c9912a5dcd80aade04f5342        5712  server/tests/flags.rs
@@ -36,7 +36,7 @@ b636ee835da9fff3c0b9ba60eed6f5e8c5261700f547a9a40bf15dcc9aa91576       15215  se
 3c32175ebf0fa3fabe846a2c2b0c0bb3fd9a30a0809adfb04f819063542827b4       17109  server/src/problems.rs
 4d9205e9e5df421f3578a69d8c46462c95d1f020dcbfa0f0a391efd5a8ec803a       18088  server/src/safety.rs
 215080deba8dfd34689fe1486221b85780d3eca8e29e8ad669add6efbad47f7f       18497  server/tests/chat.rs
-3a88657666b83138d8bcb8a6b02be1339aebb2bcdd9b87ef5c7a96c598eebaaf       18704  server/src/auto.rs
+86a9c6ba343a8bb833a6489a84a1b7229da6a884fc61855d5a4ae367de0870e5       18816  server/src/auto.rs
 c400c59f5a8baff0f9f72b13af07186f8c9f09a431212dffa16e585eb4c0eecb       18999  server/src/launchlog.rs
 d655169207edaa6b92700dcb3d2d8eb5503677a160950cc009fb4cc5ecfb6a98       21042  server/tests/conn_guard.rs
 d88458b20763991f668b0c3c22f4c85606ab54c3d29199c39d52f4b746657676       24035  server/tests/relay2.rs
@@ -52,10 +52,10 @@ ca6f174046dfc0b736e8f3b6905c515d6a44bcf3f8ceb16b7168b90f83fcc742       28265  se
 200149bf5209d1fdb14a490e7c6025a4a45577f4796979e45bb1e559ce2b5378       38529  server/src/more.rs
 c5e2a65fb7b3242b3ccea0b8622d73f134b435dc7b30a6f6145202aa788ed29a       40685  server/tests/api.rs
 d1170a918095b554df5dece5c855d64bf82ef525bb8e9decfc2175fa723cef50       44857  server/src/community.rs
-f124d8a7c1904829bfd5610a7587fb7bd58e72fdb7fdcdd070470a9a31834f4f       45647  server/Cargo.lock
+bfe4d30e5c1a4eeae6fcb2f533559847489d90f8c80094b26d83a4ed556356f1       45647  server/Cargo.lock
 3c454f4f612aaf3803a65b5b56654c266bb1f012cdd9b8ed7ccbf690ac23ce45       46168  server/src/remote.rs
 5b0852269608eefbf521a09bc4091b5cb514f6911422154f91b6e345714b8bea       47691  server/src/survival.rs
 afd19099a5bb56c22dc453ec5aed80244190c169f37621151b54e5aae8f81980       48123  server/src/records.rs
-defd63ce3b07758f74de5be8eb8e2ce90bbd3166d28de01cbb483416801ec916       48957  server/src/setup.rs
 4781ccb9645aab4a36e7b47ec434aaa3033d36544a75b54f85aa1a8781f2bbef       50176  server/src/api.rs
-a3eff9a93343dc1210148eab3e2e098519608f8813ec047a5b33b6dac43826b5       52255  server/src/lobby.rs
+ea778f1b58b12bb76921e0b7817ab76b62fc4336bb3e40e3f86214d5f4b5f421       50225  server/src/setup.rs
+5f6f95495651520f1fa3a2765095a74d5d627adb5b80b5103cb7d094b4c75044       52578  server/src/lobby.rs

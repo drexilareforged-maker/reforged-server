@@ -23,8 +23,9 @@ pub const MAX_SPOTS: usize = 16;
 pub const COLORS: u32 = 20;
 pub const FACTIONS: u32 = 4;
 pub const TEAMS: u32 = 4;
-/// The launcher's order for new armies' colours (launcher/ui/app.js DEFAULT_COLORS), then the rest.
-pub const DEFAULT_COLORS: [u32; 10] = [3, 1, 2, 4, 10, 9, 5, 8, 6, 7];
+/// The launcher's order for new armies' colours (launcher/ui/app.js DEFAULT_COLORS). Black, 7, is last: the launchers from 0.23.16 on do
+/// not offer it (TODO 192), and it is given only when the 19 others are taken. A player who asks for it (an older launcher) still gets it.
+pub const DEFAULT_COLORS: [u32; COLORS as usize] = [3, 1, 2, 4, 10, 9, 5, 8, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 7];
 const MAX_OPTIONS: usize = 120;
 const MAX_MODS: usize = 32;
 const MAX_MODS_BYTES: usize = 64 * 1024;
@@ -264,7 +265,7 @@ impl Setup {
     }
 
     fn free_color(&self) -> u32 {
-        DEFAULT_COLORS.iter().copied().chain(1..=COLORS).find(|c| !self.color_taken(*c, None)).unwrap_or(1)
+        DEFAULT_COLORS.iter().copied().find(|c| !self.color_taken(*c, None)).unwrap_or(1)
     }
 
     /// (0.7.1) Every army's colour its own (requested: no two armies may share a colour; a taken
@@ -284,7 +285,7 @@ impl Setup {
                 continue;
             }
             let later: Vec<u32> = self.slots[i + 1..].iter().filter(|s| army(s)).map(|s| s.color).collect();
-            let order = || DEFAULT_COLORS.iter().copied().chain(1..=COLORS);
+            let order = || DEFAULT_COLORS.iter().copied();
             let c = order().find(|c| !used.contains(c) && !later.contains(c)).or_else(|| order().find(|c| !used.contains(c))).unwrap_or(1);
             self.slots[i].color = c;
             used.push(c);
@@ -762,6 +763,27 @@ mod tests {
         assert!(s.member_change(9, &json!({ "observe": true })).is_ok());
         assert_eq!((s.slots[2].kind, s.observers.clone()), (Kind::Open, vec![9]));
         assert!(s.member_change(9, &json!({ "team": 2 })).is_err(), "an observer has no army");
+    }
+
+    // (TODO 192) black, 7, is given last; whoever has it, or asks for it from an older launcher, keeps it
+    #[test]
+    fn black_is_last() {
+        let mut all = DEFAULT_COLORS.to_vec();
+        assert_eq!(all.last(), Some(&7));
+        all.sort();
+        assert_eq!(all, (1..=COLORS).collect::<Vec<_>>(), "every colour once");
+        let mut s = Setup::new("SCMP_009", 16, 7, 1, None);
+        for spot in 2..=16 {
+            let _ = s.host_change(&json!({ "slot": spot, "kind": "ai", "ai": "rush" }));
+        }
+        assert_eq!(s.armies(), 16);
+        assert!(s.slots.iter().all(|x| x.color != 7), "{:?}", s.slots.iter().map(|x| x.color).collect::<Vec<_>>());
+        assert!(s.member_change(7, &json!({ "color": 7 })).is_ok());
+        assert_eq!(s.slots[s.slot_of(7).unwrap()].color, 7);
+        let given = json!({ "slots": [{ "kind": "human", "color": 7 }, { "kind": "ai", "ai": "rush", "color": 7 }] });
+        let s = Setup::new("SCMP_009", 4, 7, 1, Some(&given));
+        assert_eq!(s.slots[0].color, 7);
+        assert_ne!(s.slots[1].color, 7);
     }
 
     // (0.7.1: a colour another army holds is locked out)
