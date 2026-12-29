@@ -3,6 +3,7 @@
 // the notice before maintenance, the status page), with records.rs, games.rs, ratings.rs, live.rs and vault.rs.
 pub mod api;
 pub mod auto;
+pub mod bridge;
 pub mod chat;
 pub mod community;
 pub mod db;
@@ -194,6 +195,8 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
             }
         });
     }
+    // (0.9.6) the legs of split games, to the remote relay and back
+    tokio::spawn(bridge::run(relay_socket.clone(), lobbies.clone(), stats.clone()));
     tokio::spawn(relay::run(relay_socket, lobbies.clone(), stats));
     {
         let app = app.clone();

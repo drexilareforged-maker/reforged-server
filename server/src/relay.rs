@@ -8,6 +8,8 @@
 //   6 PONG   [nonce 8]                         the same nonce, at most PINGS_PER_SECOND an address
 // A ticket is the one its member got from the HTTPS API when it joined; the relay passes packets only between members
 // of the same lobby, to the address each one last bound from, and caps each ticket's traffic.
+// (0.9.6) In a split game (remote.rs choose_split) a packet from a member of the main side to one of the remote side goes on
+// through the sender's leg to the remote relay (bridge.rs); what comes back that way leaves from this relay's socket.
 use crate::lobby::Lobbies;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,13 @@ pub const PONG: u8 = 6;
 pub const PINGS_PER_SECOND: u32 = 50;
 /// A game packet's size at most (the game's own are under 1,400 bytes).
 pub const MAX_PAYLOAD: usize = 1500;
+/// (0.9.6) A split game's remote-side member whose game packets came here this lately, and none through a leg, has lost its
+/// way through the remote relay (its launcher then sends through the main one): it is answered here
+const MOVED_FOR: Duration = Duration::from_secs(3);
+/// (0.9.6) A remote-side member whose game packets have come here without a pause for this long, and this long after the last
+/// one it was answered with here, hears nothing from the remote relay, although its own packets may arrive there: its launcher
+/// sends through both relays only while the remote one is silent, or for 10 s after a packet from here (link.rs hold_step)
+const DEAF_AFTER: Duration = Duration::from_secs(15);
 /// A ticket's traffic at most, bytes a second (a large game sends a few tens of KB a second per peer).
 pub const MAX_RATE: usize = 512 * 1024;
 
@@ -31,6 +40,61 @@ pub const MAX_RATE: usize = 512 * 1024;
 pub struct Stats {
     pub forwarded: u64,
     pub dropped: u64,
+}
+
+/// What a member's packet needs done
+enum To {
+    /// a BIND: answered
+    Bound,
+    Addr(std::net::SocketAddr),
+    /// (0.9.6) through the sender's leg, for this member
+    Leg(Arc<crate::bridge::Leg>, u32),
+    /// (0.9.6) both ways: the seal drops the second copy
+    Both(Arc<crate::bridge::Leg>, u32, std::net::SocketAddr),
+    Nowhere,
+}
+
+/// (0.9.6) Where a packet from `sender` to `to` goes: to where `to` last bound here, or, across a split game, through the
+/// sender's leg; when that way is not up but `to` is bound here, directly. To one that hears nothing from the remote relay
+/// (DEAF_AFTER): both ways, for as long as its game packets keep coming here. (They do so while it is answered here, so it stays
+/// that way even if the remote relay is heard again: some bytes, and no gap.)
+fn way(legs: &crate::bridge::Legs, lobby: &mut crate::lobby::Lobby, sender: i64, to: i64, now: Instant) -> To {
+    let across = lobby.game_relay.as_ref().map_or(false, |g| g.on_main_side(sender) && !g.on_main_side(to));
+    let Some(m) = lobby.members.iter_mut().find(|m| m.user.id == to && to != sender) else { return To::Nowhere };
+    let Some(addr) = m.relay_addr else {
+        return if across { legs.get(lobby.id, sender).map_or(To::Nowhere, |leg| To::Leg(leg, to as u32)) } else { To::Nowhere };
+    };
+    let leg = if across { legs.get(lobby.id, sender) } else { None };
+    let Some(leg) = leg else {
+        m.answered_at_main = Some(now);
+        return To::Addr(addr);
+    };
+    let lately = |t: Option<Instant>| t.map_or(false, |t| now.saturating_duration_since(t) < MOVED_FOR);
+    let moved = lately(m.data_at_main) && !lately(m.heard_by_leg);
+    if moved || !leg.up() {
+        m.answered_at_main = Some(now);
+        return To::Addr(addr);
+    }
+    if !lately(m.data_at_main) {
+        m.deaf = false;
+    } else if !m.deaf {
+        let long = |t: Option<Instant>| t.map_or(true, |t| now.saturating_duration_since(t) >= DEAF_AFTER);
+        m.deaf = long(m.data_since) && long(m.answered_at_main);
+    }
+    if m.deaf {
+        m.answered_at_main = Some(now);
+        return To::Both(leg, to as u32, addr);
+    }
+    To::Leg(leg, to as u32)
+}
+
+/// A game packet from `sender`, as a launcher gets it
+fn from_packet(out: &mut Vec<u8>, sender: i64, payload: &[u8]) {
+    out.clear();
+    out.extend_from_slice(MAGIC);
+    out.push(FROM);
+    out.extend_from_slice(&(sender as u32).to_le_bytes());
+    out.extend_from_slice(payload);
 }
 
 pub async fn run(socket: Arc<UdpSocket>, lobbies: Arc<Mutex<Lobbies>>, stats: Arc<Mutex<Stats>>) {
@@ -91,8 +155,9 @@ pub async fn run(socket: Arc<UdpSocket>, lobbies: Arc<Mutex<Lobbies>>, stats: Ar
             rates.retain(|_, r| now.duration_since(r.0) < Duration::from_secs(5));
             last_prune = now;
         }
-        let target = {
+        let (sender, target) = {
             let mut l = lobbies.lock().unwrap();
+            let l = &mut *l;
             let Some(&(lobby_id, user_id)) = l.tickets.get(&ticket) else {
                 stats.lock().unwrap().dropped += 1;
                 continue;
@@ -111,31 +176,52 @@ pub async fn run(socket: Arc<UdpSocket>, lobbies: Arc<Mutex<Lobbies>>, stats: Ar
             if let Some(me) = lobby.members.iter_mut().find(|m| m.user.id == user_id) {
                 me.relay_addr = Some(from);
                 me.last_seen = now;
+                me.relay_at = Some(now);
+                if kind == DATA {
+                    if me.data_at_main.map_or(true, |t| now.saturating_duration_since(t) >= MOVED_FOR) {
+                        me.data_since = Some(now);  // (after a pause, or the first)
+                    }
+                    me.data_at_main = Some(now);
+                }
             }
-            match kind {
-                BIND => None,
+            let to = match kind {
+                BIND => To::Bound,
                 DATA if n >= 23 && n - 23 <= MAX_PAYLOAD => {
                     let to = u32::from_le_bytes([pkt[19], pkt[20], pkt[21], pkt[22]]) as i64;
-                    lobby.members.iter().find(|m| m.user.id == to && to != user_id).and_then(|m| m.relay_addr).map(|addr| (addr, user_id))
+                    way(&l.legs, lobby, user_id, to, now)
                 }
                 _ => continue,
-            }
+            };
+            (user_id, to)
         };
-        match (kind, target) {
-            (BIND, _) => {
+        let (target, second) = match target {
+            To::Both(leg, to, addr) => (To::Leg(leg, to), Some(addr)),
+            t => (t, None),
+        };
+        if let Some(addr) = second {
+            from_packet(&mut out, sender, &pkt[23..]);
+            let _ = socket.send_to(&out, addr).await;
+        }
+        match target {
+            To::Bound => {
                 let _ = socket.send_to(&[MAGIC[0], MAGIC[1], BOUND], from).await;
             }
-            (_, Some((addr, sender))) => {
-                out.clear();
-                out.extend_from_slice(MAGIC);
-                out.push(FROM);
-                out.extend_from_slice(&(sender as u32).to_le_bytes());
-                out.extend_from_slice(&pkt[23..]);
+            To::Addr(addr) => {
+                from_packet(&mut out, sender, &pkt[23..]);
                 if socket.send_to(&out, addr).await.is_ok() {
                     stats.lock().unwrap().forwarded += 1;
                 }
             }
-            _ => {
+            To::Leg(leg, to) => {
+                let sent = leg.forward(to, &pkt[23..], &mut out);
+                let mut s = stats.lock().unwrap();
+                if sent {
+                    s.forwarded += 1;
+                } else {
+                    s.dropped += 1;
+                }
+            }
+            To::Both(..) | To::Nowhere => {
                 stats.lock().unwrap().dropped += 1;
             }
         }

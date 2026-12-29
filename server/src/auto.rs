@@ -9,6 +9,7 @@
 // A launcher that doesn't know these lobbies is not shown them (api.rs list, `auto=1`).
 use crate::db::User;
 use crate::lobby::{Lobbies, Lobby, NewLobby, MODE_LAUNCHER};
+use crate::remote::{Choice, Decision, BRIDGE_MS};
 use crate::setup::Kind;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -202,10 +203,33 @@ pub fn beat(ls: &mut Lobbies, plans: &[Plan], now: Instant) {
     }
 }
 
-/// Who has the host's part in the game: the player in a start with the quickest way to the relay (the first of them when
-/// none is known).
-pub fn pick_host(l: &Lobby) -> Option<i64> {
-    seated(l).into_iter().min_by_key(|u| l.member(*u).and_then(|m| m.ping).unwrap_or(u32::MAX))
+/// A member's trip that nobody knows
+const UNKNOWN_MS: u64 = 10_000;
+
+/// Who has the host's part in the game: the player in a start with the shortest way to all the others together, through the
+/// relays THIS game takes (`d`); the first of them when that is the same. (0.9.6: before, always the one nearest to the main
+/// relay: a player beside it, among others who all play through a relay far away, became the host although theirs was the
+/// longest way of all. In the battle every PC sends its orders to every other and none through the host; but at the start the
+/// others find each other through the host's game.)
+pub fn pick_host(l: &Lobby, d: &Decision) -> Option<i64> {
+    // (on the main relay?, the trip to their relay)
+    let way = |user: i64| {
+        let Some((i, m)) = l.members.iter().enumerate().find(|(_, m)| m.user.id == user) else { return (true, UNKNOWN_MS) };
+        let (on_main, relay) = match &d.choice {
+            Choice::Main => (true, ""),
+            Choice::Remote(r) => (false, r.as_str()),
+            Choice::Split { relay, main_side } => (main_side.contains(&i), relay.as_str()),
+        };
+        let trip = if on_main { m.ping.filter(|_| !m.main_unreachable) } else { m.relay_pings.get(relay).copied() };
+        (on_main, trip.map_or(UNKNOWN_MS, u64::from))
+    };
+    // (the ones who watch count among the others: they too find everybody through the host)
+    let all: Vec<(i64, (bool, u64))> = l.members.iter().map(|m| (m.user.id, way(m.user.id))).collect();
+    let cost = |user: i64| {
+        let (side, trip) = way(user);
+        all.iter().filter(|(u, _)| *u != user).map(|(_, (s, t))| trip + t + if *s != side { u64::from(BRIDGE_MS) } else { 0 }).sum::<u64>()
+    };
+    seated(l).into_iter().min_by_key(|u| cost(*u))
 }
 
 /// The host shown of a lobby that has none
@@ -304,6 +328,37 @@ mod tests {
         ls.launched(id);
         beat(&mut ls, &p, at(now, 12));
         assert_eq!(ls.map.values().filter(|l| !l.in_game).count(), 1);
+    }
+
+    // One player beside the main relay and three beside Moscow: the game goes through Moscow, and its host is the one nearest to
+    // Moscow, not the one nearest to a relay the game does not use. With Moscow down it is the one nearest to the main relay.
+    #[test]
+    fn the_host_is_the_nearest_to_the_relay_the_game_takes() {
+        use crate::remote::{PolicyRelay, RelayPolicy};
+        let start = |up: bool, pings: [(i64, Value, Value); 4]| {
+            let (mut ls, p, id, now) = made();
+            ls.policy = RelayPolicy { enabled: true, margin_ms: 30, force: false, relays: vec![PolicyRelay { id: "moscow".into(), addr: "203.0.113.5:16503".into(), healthy: up, until: None }] };
+            for (i, main, moscow) in pings {
+                ls.join(id, u(i), MODE_LAUNCHER, "ui-99", 1).unwrap();
+                ls.member_change(id, i, &json!({ "stats": { "ping": main, "relay_proto": 1, "relay_pings": { "moscow": moscow } } })).unwrap();
+            }
+            beat(&mut ls, &p, at(now, 1));
+            ready(&mut ls, id, &[1, 2, 3, 4]);
+            beat(&mut ls, &p, at(now, 2));
+            beat(&mut ls, &p, at(now, 10));
+            let l = &ls.map[&id];
+            assert!(l.starting);
+            let g = l.game_relay.as_ref().unwrap();
+            (l.host, g.remote.clone(), g.split.is_some())
+        };
+        let n = Value::Null;
+        let one = || [(1, json!(20), json!(130)), (2, json!(150), json!(25)), (3, json!(145), json!(12)), (4, json!(160), json!(30))];
+        assert_eq!(start(true, one()), (3, Some("moscow".to_string()), false));
+        assert_eq!(start(false, one()), (1, None, false));
+        // split: one who reaches only the main relay, three who play through Moscow: the host is one of the three, their nearest
+        assert_eq!(start(true, [(1, json!(5), n.clone()), (2, json!(150), json!(25)), (3, json!(145), json!(12)), (4, json!(160), json!(30))]), (3, Some("moscow".to_string()), true));
+        // and the other way round
+        assert_eq!(start(true, [(1, json!(20), n.clone()), (2, json!(30), n.clone()), (3, json!(25), n), (4, json!(160), json!(5))]), (1, Some("moscow".to_string()), true));
     }
 
     #[test]

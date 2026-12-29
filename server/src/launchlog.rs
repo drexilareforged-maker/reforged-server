@@ -231,11 +231,39 @@ pub struct LaunchLog {
     pub path: Option<PathBuf>,
     /// the last lines written, newest last (for tests and for the admin's quick look)
     pub recent: Vec<String>,
+    /// (0.9.6) the last lines of `write_reach`, newest last (for tests)
+    pub reach: Vec<String>,
+}
+
+/// (0.9.6) How far a start that ended badly had come with its relays: its members, those whose launcher was heard at the main
+/// relay since the start began, and the bridge's legs (src/bridge.rs) with those the remote relay had answered
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    pub members: usize,
+    pub at_main: usize,
+    /// ... and whose game's packets came there
+    pub sent: usize,
+    pub legs: usize,
+    pub legs_bound: usize,
 }
 
 impl LaunchLog {
     pub fn write(&mut self, e: &LaunchEnd) {
         self.write_at(e, crate::db::now());
+    }
+
+    /// (0.9.6) After a start's line, when it did not begin a battle: counts only, no names. A line of its own, printed and not
+    /// in the file, so that whatever reads launch-stats.log finds it as it was.
+    pub fn write_reach(&mut self, lobby: u64, e: &LaunchEnd, r: Reach) {
+        if e.class == "ok" {
+            return;
+        }
+        let line = format!("lobby {} start ended ({}): {} of {} member(s) bound at the main relay, {} of {} leg(s) bound at the remote relay, {} sent game packets through the main relay", lobby, e.class, r.at_main, r.members, r.legs_bound, r.legs, r.sent);
+        println!("sc64-server: {}", line);
+        self.reach.push(line);
+        if self.reach.len() > 100 {
+            self.reach.drain(..50);
+        }
     }
 
     pub fn write_at(&mut self, e: &LaunchEnd, at: i64) {

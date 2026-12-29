@@ -125,6 +125,13 @@ What the launchers' new calls are is listed at the top of `src/more.rs`. What ch
 - **The relay** answers a ping (kind 5, `S6\x05` and 8 bytes, at most 50 a second an address) for the launchers' connection test.
 - **Ratings** (`src/ratings.rs`): Weng and Lin's Bayesian approximation (Bradley-Terry, every pair of teams), from their 2011 paper; 1500 / 500 to start, shown as mean minus three uncertainties. A game is settled from its players' launchers' reports (`src/games.rs`): rated only with two sides of players, no AI, no sim mods, not a resumed save, three minutes at least, and two players' games agreeing on who won.
 
+## 0.9.6 (2026-12-28): a game that no single relay reaches everybody of
+
+- **Why:** a game's traffic went through one relay for everybody. With one player whose network blocks the main server and another who does not reach the remote relay (Moscow), no relay reaches both, and the game never connected.
+- **What happens now:** such a game is split. The players who cannot reach the main relay use the remote one, everybody else the main one, and the main server joins the two (`src/bridge.rs`): for each player on the main side it holds one UDP socket, bound at the remote relay with that player's ticket there. Neither the launchers nor the remote relay's program change. A game that one relay reaches everybody of goes as before.
+- **The log:** `lobby N relay: main + moscow (split: 6 on main, 3 on moscow), sealed (...)`. A start that ends without a battle is followed by `lobby N start ended (<class>): 5 of 9 member(s) bound at the main relay, 6 of 6 leg(s) bound at the remote relay, 5 sent game packets through the main relay` (counts only; `launch-stats.log` is as it was). Every start also says what its relay was chosen from: `lobby N pings: 9 members, 6 to main, 6 to moscow; 3 said main is unreachable, 0 too old for sealed traffic`.
+- **What it needs:** UDP from this server to the remote relay's port, and the answers back; no port opens. If the last number in that line stays 0, that way is shut. At most 256 such sockets over all games (`MAX_LEGS`); a game that would need more is not split.
+
 ## The rest of Reforged
 
 The game: [Reforged-Alliance](https://github.com/drexilareforged-maker/Reforged-Alliance). The launcher:

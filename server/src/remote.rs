@@ -378,6 +378,9 @@ pub struct PingInfo {
 pub enum Choice {
     Main,
     Remote(String),
+    /// (0.9.6) No single relay reaches everybody: the members at these places (in the list given) use the main relay, all the
+    /// others this remote one, and src/bridge.rs joins the two. Only `choose_split` says so, never `choose`.
+    Split { relay: String, main_side: Vec<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -451,7 +454,73 @@ pub fn choose(policy: &RelayPolicy, members: &[PingInfo], now: Instant) -> Decis
     }
 }
 
+/// (0.9.6) The way between the main relay and a remote one, about (ms there and back; main to Moscow measured on 2026-12-28: 122)
+pub const BRIDGE_MS: u32 = 120;
+/// (0.9.6) From this many members on, nobody who is far nearer to a remote relay (by BRIDGE_MS less the margin, 90 ms: a player in
+/// Russia, not one in Germany; no pair's way over the bridge is then longer than theirs through the main relay by more than the
+/// margin) plays through the main one, although they have a ping to it. Measured in the live log of 2026-12-23 to 28, starts with three members or more: main relay 2 went well, 14
+/// failed (four of them with a main ping from everybody); Moscow 82 and 7. With two members the main relay did well (29 of 29).
+pub const NEAR_FROM: usize = 3;
+
+/// (0.9.6) The relay for a game that begins. As `choose` says when it says a remote relay, or the main one with nobody blocked
+/// from it and nobody far nearer to a remote one (NEAR_FROM). Otherwise the remote relay for it is the healthy one the most
+/// blocked members have a ping to (as many: the most of those near it, then the lowest worst pair of both; still the same: the
+/// first listed). If every member has a ping to it and its worst path is not longer than the main relay's by more than the
+/// margin, all play there (one player's nearness makes nobody else's way long). If not, the game is split: those blocked from
+/// the main relay, those without a ping to it and those far nearer to the remote relay
+/// use the remote one, everybody else the main one, and src/bridge.rs joins the two. A blocked member without a ping to the
+/// remote relay stays on the main side and is named in `unreached`. `room`: how many legs (one for each main-side member) may
+/// still be opened; a game that needs more is not split.
+pub fn choose_split(policy: &RelayPolicy, members: &[PingInfo], now: Instant, room: usize) -> Decision {
+    let one = choose(policy, members, now);
+    if one.choice != Choice::Main || !one.sealed || !policy.enabled || members.len() < 2 {
+        return one;
+    }
+    // (the way to the main relay as the launcher measured it; a ping kept from before it said "unreachable" is none)
+    let main = |m: &PingInfo| m.main.filter(|_| !m.main_unreachable);
+    // (a member who said "unreachable" and has no ping to the remote relay either goes to its side all the same: the main relay
+    // is lost for them as measured, and a launcher on the remote side also sends through the main relay while the remote one is
+    // silent, one on the main side never the other way round. Both pings missing was seen live on 2026-12-28 in a game that worked)
+    let remote_side = |m: &PingInfo, id: &str| m.relays.get(id).map_or(m.main_unreachable, |&r| main(m).map_or(true, |x| members.len() >= NEAR_FROM && r + BRIDGE_MS.saturating_sub(policy.margin_ms) <= x));
+    let mut best: Option<(usize, usize, u32, &str)> = None;
+    for r in policy.relays.iter().filter(|r| r.healthy && r.until.map_or(true, |u| now < u)) {
+        let theirs: Vec<&PingInfo> = members.iter().filter(|m| remote_side(m, &r.id)).collect();
+        let blocked = theirs.iter().filter(|m| m.main_unreachable && m.relays.contains_key(&r.id)).count();
+        let known: Vec<u32> = theirs.iter().filter_map(|m| m.relays.get(&r.id).copied()).collect();  // (one nobody has a ping to wins no tie)
+        let (n, w) = (known.len(), worst_pair(&known));
+        if !theirs.is_empty() && best.map_or(true, |(bb, bn, bw, _)| (blocked, n) > (bb, bn) || ((blocked, n) == (bb, bn) && w < bw)) {
+            best = Some((blocked, n, w, r.id.as_str()));
+        }
+    }
+    let Some((_, _, _, id)) = best else { return one };
+    // (nobody is blocked where both are known: `choose` had taken a remote relay every member reaches)
+    let worst = |p: Vec<Option<u32>>| p.into_iter().collect::<Option<Vec<u32>>>().map(|p| worst_pair(&p));
+    if let (Some(there), Some(here)) = (worst(members.iter().map(|m| m.relays.get(id).copied()).collect()), worst(members.iter().map(main).collect())) {
+        if there <= here + policy.margin_ms {
+            return Decision { choice: Choice::Remote(id.to_string()), why: "a member is far nearer to a remote relay", unreached: Vec::new(), ..one };
+        }
+    }
+    let main_side: Vec<usize> = (0..members.len()).filter(|&i| !remote_side(&members[i], id)).collect();
+    // (named still, as a warning only: those who measured a way to neither)
+    let unreached: Vec<usize> = one.unreached.iter().copied().filter(|&i| !members[i].relays.contains_key(id)).collect();
+    if main_side.is_empty() {
+        return Decision { choice: Choice::Remote(id.to_string()), why: "nobody is on the main relay's side", unreached, ..one };
+    }
+    if main_side.len() > room {
+        return Decision { why: "no single relay suits every member, and the bridge to the remote relay is full", ..one };
+    }
+    Decision { choice: Choice::Split { relay: id.to_string(), main_side }, why: if one.main_blocked { "no single relay reaches every member" } else { "a member is far nearer to a remote relay, and it does not suit every member" }, unreached, ..one }
+}
+
 // --- a game's relay, tickets and keys ---
+
+/// (0.9.6) A split game's two sides: who uses the main relay (everyone else the remote one), and the remote relay's address
+/// (at the launch: src/bridge.rs opens the main side's legs to it)
+#[derive(Clone, Debug)]
+pub struct Split {
+    pub main_side: Vec<i64>,
+    pub addr: std::net::SocketAddrV4,
+}
 
 /// One game's relay: which, whether its traffic is sealed, a remote relay's tickets (one for each member) and the keys (one
 /// for each ordered pair of members, with a generation that goes up when a member comes back and the pair gets a new key).
@@ -465,6 +534,9 @@ pub struct GameRelay {
     pub unreached: Vec<i64>,
     /// (relay3) some member cannot reach the main relay (Decision.main_blocked)
     pub main_blocked: bool,
+    /// (0.9.6) set when the game is split; `remote` and `tickets` are then those of a game on that remote relay, for ALL
+    /// members (the main side's tickets are used by their legs, src/bridge.rs)
+    pub split: Option<Split>,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -476,11 +548,11 @@ fn random<const N: usize>() -> [u8; N] {
 impl GameRelay {
     pub fn new(d: &Decision, users: &[i64]) -> GameRelay {
         let remote = match &d.choice {
-            Choice::Remote(id) => Some(id.clone()),
+            Choice::Remote(id) | Choice::Split { relay: id, .. } => Some(id.clone()),
             Choice::Main => None,
         };
         let unreached = d.unreached.iter().filter_map(|&i| users.get(i).copied()).collect();
-        let mut g = GameRelay { remote, sealed: d.sealed, tickets: HashMap::new(), keys: HashMap::new(), unreached, main_blocked: d.main_blocked };
+        let mut g = GameRelay { remote, sealed: d.sealed, tickets: HashMap::new(), keys: HashMap::new(), unreached, main_blocked: d.main_blocked, split: None };
         for &u in users {
             if g.remote.is_some() {
                 g.tickets.insert(u, random());
@@ -494,6 +566,20 @@ impl GameRelay {
             }
         }
         g
+    }
+
+    /// (0.9.6) The game of a decision, with the remote relay's address (needed for a split game only)
+    pub fn begin(d: &Decision, users: &[i64], addr: Option<std::net::SocketAddrV4>) -> GameRelay {
+        let mut g = GameRelay::new(d, users);
+        if let (Choice::Split { main_side, .. }, Some(addr)) = (&d.choice, addr) {
+            g.split = Some(Split { main_side: main_side.iter().filter_map(|&i| users.get(i).copied()).collect(), addr });
+        }
+        g
+    }
+
+    /// (0.9.6) `user` uses the main relay although the game has a remote one: a split game's main side
+    pub fn on_main_side(&self, user: i64) -> bool {
+        self.split.as_ref().map_or(false, |s| s.main_side.contains(&user))
     }
 
     /// `user` comes back into the battle: every key between them and the others is new (a new generation), so that no
@@ -516,12 +602,15 @@ impl GameRelay {
             v["unreached"] = json!(self.unreached.len());
             v["you_unreached"] = json!(self.unreached.contains(&user));
         }
+        // (0.9.6) a split game's main side is told of no remote relay: its launcher then uses the main relay alone, sealed
+        let relay_addr = relay_addr.filter(|_| !self.on_main_side(user));
         if let (Some(id), Some(addr), Some(t)) = (&self.remote, relay_addr, self.tickets.get(&user)) {
             v["relay"] = json!({ "id": id, "addr": addr, "ticket": crate::db::hex(t) });
             // (relay3) a member cannot reach the main relay: it is no fallback for the whole game (the launchers then send
             // through both relays while the remote one is silent, and go back to it alone when it answers; a launcher before
             // relay3 ignores this and falls back for good after 8 s, as relay2 made it)
-            if self.main_blocked {
+            // (0.9.6: nor for the remote side of a split game, whoever is blocked: its sides stay as they are)
+            if self.main_blocked || self.split.is_some() {
                 v["relay"]["main_fallback"] = json!(false);
             }
         }
@@ -745,6 +834,156 @@ mod tests {
         let ru = [member(true, 150, Some(25)), member(true, 160, Some(30))];
         let g = GameRelay::new(&choose(&pol(true), &ru, now), &[7, 8]);
         assert!(g.doc(7, "g", Some("203.0.113.5:16501"))["relay"]["main_fallback"].is_null(), "everyone reaches the main relay: as relay2");
+    }
+
+    // (0.9.6) three members or more: nobody far nearer to a remote relay plays through the main one
+    #[test]
+    fn nobody_near_a_remote_relay_plays_through_the_main_one() {
+        let now = Instant::now();
+        let m = |main, moscow| who(Some(main), false, &[("moscow", moscow)]);
+        let far = "a member is far nearer to a remote relay";
+        // two in the USA, two in Russia, everybody with a ping to both (choose: main 150 + 145, Moscow 130 + 135: not clearly faster)
+        let g = [m(20, 130), m(25, 135), m(150, 12), m(145, 25)];
+        assert_eq!(choose(&pol(true), &g, now).why, "no remote relay is clearly faster");
+        let d = choose_split(&pol(true), &g, now, 16);
+        assert_eq!((d.choice, d.why, d.unreached.len(), d.main_blocked), (Choice::Remote("moscow".into()), far, 0, false));
+        // one of them has no ping to Moscow: split, each on the nearer side
+        let g = [m(20, 130), who(Some(25), false, &[]), m(150, 12), m(145, 25)];
+        assert_eq!(choose_split(&pol(true), &g, now, 16).choice, split("moscow", &[0, 1]));
+        // five in the USA and one in Russia, who all reach both: split; the five keep their way, Moscow would make it 260
+        let g = [m(20, 130), m(20, 130), m(20, 130), m(20, 130), m(20, 130), m(150, 25)];
+        assert_eq!(choose_split(&pol(true), &g, now, 16).choice, split("moscow", &[0, 1, 2, 3, 4]));
+        // one in Germany, a little nearer to Moscow: all stay (89 ms nearer; the next line 90)
+        assert_eq!(choose_split(&pol(true), &[m(20, 130), m(20, 130), m(110, 21)], now, 16).choice, Choice::Main);
+        assert_eq!(choose_split(&pol(true), &[m(20, 130), m(20, 130), m(110, 20)], now, 16).choice, split("moscow", &[0, 1]));
+        // everybody reaches Moscow, but two of them very slowly: split
+        let g = [m(20, 230), m(25, 235), m(150, 12)];
+        let d = choose_split(&pol(true), &g, now, 16);
+        assert_eq!((d.choice, d.main_blocked), (split("moscow", &[0, 1]), false));
+        // with two members as before; with nobody far nearer, or Moscow down, or an old launcher too
+        assert_eq!(choose_split(&pol(true), &[m(20, 130), m(125, 20)], now, 16).choice, Choice::Main);
+        assert_eq!(choose_split(&pol(true), &[m(20, 130), m(60, 90), m(90, 60)], now, 16).choice, Choice::Main);
+        let g = [m(20, 130), m(25, 135), m(150, 12), m(145, 25)];
+        assert_eq!(choose_split(&pol(false), &g, now, 16).choice, Choice::Main);
+        let mut old = g.to_vec();
+        old[0].capable = false;
+        assert_eq!(choose_split(&pol(true), &old, now, 16).why, "a launcher is too old");
+        // the remote side of such a split has no fallback to the main relay either
+        let d = choose_split(&pol(true), &[m(20, 230), m(25, 235), m(150, 12)], now, 16);
+        let g = GameRelay::begin(&d, &[7, 8, 9], Some("203.0.113.5:16503".parse().unwrap()));
+        assert_eq!(g.doc(9, "g", Some("203.0.113.5:16503"))["relay"]["main_fallback"], json!(false));
+        assert!(g.doc(7, "g", Some("203.0.113.5:16503"))["relay"].is_null());
+    }
+
+    // (0.9.6) the split: every branch of `choose_split`
+
+    /// A member with these trips: main (None: no ping), whether it said "unreachable", and to each relay
+    fn who(main: Option<u32>, unreachable: bool, relays: &[(&str, u32)]) -> PingInfo {
+        PingInfo { capable: true, main, relays: relays.iter().map(|(k, v)| (k.to_string(), *v)).collect(), main_unreachable: unreachable }
+    }
+
+    fn two(first: bool, second: bool) -> RelayPolicy {
+        let r = |id: &str, healthy| PolicyRelay { id: id.into(), addr: "203.0.113.5:16503".into(), healthy, until: None };
+        RelayPolicy { enabled: true, margin_ms: 30, force: false, relays: vec![r("moscow", first), r("berlin", second)] }
+    }
+
+    fn split(relay: &str, main_side: &[usize]) -> Choice {
+        Choice::Split { relay: relay.into(), main_side: main_side.to_vec() }
+    }
+
+    #[test]
+    fn a_game_no_single_relay_reaches_is_split() {
+        let now = Instant::now();
+        let m = |x| who(Some(x), false, &[]);
+        let b = |x| who(None, true, &[("moscow", x)]);
+        // 0 and 3 reach only main, 1 and 4 only Moscow, 2 both: 2 stays on the main side
+        let nine = [m(20), b(30), who(Some(90), false, &[("moscow", 60)]), m(40), b(35)];
+        let d = choose_split(&pol(true), &nine, now, 16);
+        assert_eq!(d, Decision { choice: split("moscow", &[0, 2, 3]), sealed: true, why: "no single relay reaches every member", unreached: vec![], main_blocked: true });
+        // a blocked member without a ping to it either: on the remote side too (its launcher sends through both while Moscow is
+        // silent; on the main side it would only have the relay it said does not answer)
+        let d = choose_split(&pol(true), &[m(20), b(30), who(None, true, &[])], now, 16);
+        assert_eq!((d.choice, d.unreached), (split("moscow", &[0]), vec![2]));
+        // nobody left for the main side: a game on the remote relay, not a split
+        let d = choose_split(&pol(true), &[b(20), b(30), who(None, true, &[])], now, 16);
+        assert_eq!((d.choice, d.unreached, d.main_blocked), (Choice::Remote("moscow".into()), vec![2], true));
+        // no main ping, not said unreachable: with a ping to Moscow on the remote side, with none on the main side
+        let d = choose_split(&pol(true), &[m(20), b(30), who(None, false, &[("moscow", 9)]), who(None, false, &[])], now, 16);
+        assert_eq!((d.choice, d.unreached), (split("moscow", &[0, 3]), vec![]));
+        // a main ping kept from before the launcher said "unreachable" does not hold it on the main side
+        let d = choose_split(&pol(true), &[m(20), who(Some(5), true, &[("moscow", 30)])], now, 16);
+        assert_eq!(d.choice, split("moscow", &[0]));
+        // the legs: as many as the main side has members, or no split
+        assert_eq!(choose_split(&pol(true), &nine, now, 3).choice, split("moscow", &[0, 2, 3]));
+        let d = choose_split(&pol(true), &nine, now, 2);
+        assert_eq!((d.choice, d.unreached), (Choice::Main, vec![1, 4]));
+    }
+
+    #[test]
+    fn a_split_takes_the_remote_relay_most_blocked_members_reach() {
+        let now = Instant::now();
+        let x = |r: &[(&str, u32)]| who(None, true, r);
+        let main = who(Some(20), false, &[]);
+        // two reach berlin, one moscow, whatever the pings
+        let g = [main.clone(), x(&[("moscow", 5), ("berlin", 200)]), x(&[("berlin", 300)])];
+        assert_eq!(choose_split(&two(true, true), &g, now, 16).choice, split("berlin", &[0]));
+        // berlin down: moscow, also for the one without a ping to it, who is named
+        let d = choose_split(&two(true, false), &g, now, 16);
+        assert_eq!((d.choice, d.unreached), (split("moscow", &[0]), vec![2]));
+        // as many: the lower worst pair; the same: the first listed
+        let g = [main.clone(), x(&[("moscow", 50), ("berlin", 40)]), x(&[("moscow", 50), ("berlin", 59)])];
+        assert_eq!(choose_split(&two(true, true), &g, now, 16).choice, split("berlin", &[0]));
+        let g = [main, x(&[("moscow", 50), ("berlin", 50)])];
+        assert_eq!(choose_split(&two(true, true), &g, now, 16).choice, split("moscow", &[0]));
+    }
+
+    #[test]
+    fn everything_else_is_as_choose_says() {
+        let now = Instant::now();
+        let m = who(Some(20), false, &[]);
+        let b = who(None, true, &[("moscow", 30)]);
+        let same = |p: &RelayPolicy, g: &[PingInfo]| {
+            let d = choose_split(p, g, now, 16);
+            assert_eq!(d, choose(p, g, now));
+            d.choice
+        };
+        // one relay reaches everybody
+        assert_eq!(same(&pol(true), &[who(Some(20), false, &[("moscow", 140)]), b.clone()]), Choice::Remote("moscow".into()));
+        // nobody said "unreachable", and the one without a main ping has none to Moscow either
+        assert_eq!(same(&pol(true), &[m.clone(), who(None, false, &[])]), Choice::Main);
+        // (with one to Moscow: split, for a member with no ping to the main relay may not reach it; seen live on 2026-12-28)
+        assert_eq!(choose_split(&pol(true), &[m.clone(), who(None, false, &[("moscow", 30)])], now, 16).choice, split("moscow", &[0]));
+        assert_eq!(same(&pol(true), &[m.clone(), m.clone()]), Choice::Main);
+        // Moscow down, or its last sync too old by now
+        assert_eq!(same(&pol(false), &[m.clone(), b.clone()]), Choice::Main);
+        let mut late = pol(true);
+        late.relays[0].until = Some(now);
+        assert_eq!(same(&late, &[m.clone(), b.clone()]), Choice::Main);
+        // (a blocked member with no ping to Moscow either: split all the same, seen live on 2026-12-28)
+        assert_eq!(choose_split(&pol(true), &[who(Some(20), false, &[("moscow", 9)]), who(None, true, &[])], now, 16).choice, split("moscow", &[0]));
+        // an old launcher; switched off; one member; none
+        assert_eq!(same(&pol(true), &[member(false, 20, None), b.clone()]), Choice::Main);
+        let mut off = pol(true);
+        off.enabled = false;
+        assert_eq!(same(&off, &[m, b.clone()]), Choice::Main);
+        assert_eq!(same(&pol(true), &[b]), Choice::Main);
+        assert_eq!(same(&pol(true), &[]), Choice::Main);
+    }
+
+    #[test]
+    fn a_split_games_documents() {
+        let g = [who(Some(20), false, &[]), who(None, true, &[("moscow", 30)]), who(None, true, &[])];
+        let d = choose_split(&pol(true), &g, Instant::now(), 16);
+        let g = GameRelay::begin(&d, &[7, 8, 9], Some("203.0.113.5:16501".parse().unwrap()));
+        assert_eq!((g.tickets.len(), g.remote.as_deref()), (3, Some("moscow")), "a ticket for all of them");
+        assert!(g.on_main_side(7) && !g.on_main_side(8) && !g.on_main_side(9));
+        let doc = |u| g.doc(u, "g", Some("203.0.113.5:16501"));
+        let (a, b, c) = (doc(7), doc(8), doc(9));
+        assert!(a["relay"].is_null() && a["sealed"] == true && c["relay"]["id"] == "moscow" && c["relay"]["main_fallback"] == false);
+        assert_eq!(b["relay"], json!({ "id": "moscow", "addr": "203.0.113.5:16501", "ticket": crate::db::hex(&g.tickets[&8]), "main_fallback": false }));
+        assert_eq!((a["send"]["8"].clone(), b["send"]["7"].clone()), (b["recv"]["7"].clone(), a["recv"]["8"].clone()), "sealed across");
+        assert!(a["unreached"] == 1 && a["you_unreached"] == false && b["you_unreached"] == false && c["you_unreached"] == true);
+        assert!(!a.to_string().contains(&crate::db::hex(&g.tickets[&7])), "the main side is not told its remote ticket");
     }
 
     #[test]

@@ -348,7 +348,8 @@ fn old_launchers_and_slow_relays_stay_on_the_main_relay_in_the_plain_format() {
 
 // (relay3) A player whose network blocks the main server (its launcher says the main relay does not answer: stats.main_relay
 // "unreachable") plays with an American through the remote relay, whatever the pings say; when no remote relay reaches every
-// member, the game stays on the main relay and the document tells each member's launcher that a member cannot reach it.
+// member, the document tells each member's launcher that a member cannot reach it (0.9.6: that member is sent to the remote
+// relay all the same, its launcher tries both; the others stay on the main relay).
 #[test]
 fn a_player_who_cannot_reach_the_main_relay_plays_through_the_remote_one() {
     let moscow = free_udp();
@@ -368,12 +369,12 @@ fn a_player_who_cannot_reach_the_main_relay_plays_through_the_remote_one() {
     let q = players(&s, 2, "v");
     let id = launch_stats_twice(&s, &q, &[new_stats(20, 140), new_stats(25, 30)], &[new_stats(20, 140), blocked(json!(30))]);
     assert_eq!(doc(&s, id, &q.tokens[0]).1["relay"]["id"], "moscow");
-    // 3. the Russian reaches no remote relay either (Moscow did not answer: null): the main relay; both launchers are told
+    // 3. the Russian reaches no remote relay either (Moscow did not answer: null): 0.9.6 a split, the Russian on Moscow's side; both launchers are told
     let r = players(&s, 2, "w");
     let id = launch(&s, &r, &[new_stats(20, 140), blocked(Value::Null)]);
     let (a, b) = (doc(&s, id, &r.tokens[0]).1, doc(&s, id, &r.tokens[1]).1);
     assert!(a["relay"].is_null() && a["unreached"] == 1 && a["you_unreached"] == false, "{}", a);
-    assert!(b["relay"].is_null() && b["unreached"] == 1 && b["you_unreached"] == true, "{}", b);
+    assert!(b["relay"]["id"] == "moscow" && b["relay"]["main_fallback"] == false && b["unreached"] == 1 && b["you_unreached"] == true, "{}", b);
 }
 
 /// A lobby whose members first send `first` and then `then` as their stats, launched by the first member

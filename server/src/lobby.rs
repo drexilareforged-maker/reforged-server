@@ -10,8 +10,9 @@
 //     cancels the start, and everyone is back in the lobby.
 // A launcher of one kind can't join a lobby of the other: it is told to update.
 use crate::auto::{self, Auto};
+use crate::bridge;
 use crate::db::{random_code, User};
-use crate::launchlog::{self, LaunchEnd, LaunchLog};
+use crate::launchlog::{self, LaunchEnd, LaunchLog, Reach};
 use crate::remote::{self, GameRelay, PingInfo, RelayPolicy};
 use crate::setup::{Kind, Setup};
 use rand::Rng;
@@ -57,6 +58,16 @@ pub struct Member {
     pub relay_pings: HashMap<String, u32>,
     /// (relay3) its launcher said the main relay does not answer it (stats.main_relay "unreachable"); a later ping clears it
     pub main_unreachable: bool,
+    /// (0.9.6) When its launcher's packets last came to the main relay: any, and a game packet; and when a leg last brought a
+    /// game packet of its from the remote relay (a split game: src/bridge.rs)
+    pub relay_at: Option<Instant>,
+    pub data_at_main: Option<Instant>,
+    /// ... since when its game packets have come there without a pause, when it was last sent one from there, and whether it
+    /// seems to hear nothing from the remote relay (relay.rs way)
+    pub data_since: Option<Instant>,
+    pub answered_at_main: Option<Instant>,
+    pub deaf: bool,
+    pub heard_by_leg: Option<Instant>,
 }
 
 /// What a member lacks (from its launcher's { "need": { map, mods, how, pct } }); all of it bounded
@@ -103,7 +114,7 @@ impl Member {
     }
 
     fn new(user: User, ticket: [u8; 16], version: String) -> Member {
-        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None, launcher: String::new(), relay_proto: 0, relay_pings: HashMap::new(), main_unreachable: false }
+        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None, launcher: String::new(), relay_proto: 0, relay_pings: HashMap::new(), main_unreachable: false, relay_at: None, data_at_main: None, data_since: None, answered_at_main: None, deaf: false, heard_by_leg: None }
     }
 }
 
@@ -159,6 +170,8 @@ pub struct Lobby {
     pub game_relay: Option<GameRelay>,
     /// (server 0.9.4) The relay its game would take if it began now (None: the main one): what the members' pings are shown to
     pub likely: Option<String>,
+    /// (0.9.7) and whether it would be split between the main relay and a remote one
+    pub likely_split: bool,
     /// (server 0.9.3) A lobby the server keeps, which starts by itself (auto.rs): its host is 0, nobody, until it starts
     pub auto: Option<Auto>,
 }
@@ -275,7 +288,11 @@ impl Lobby {
         // 200 ms to players whose game then ran over a relay beside them. "relay": which one that is)
         let relay = self.game_relay.as_ref().map_or(self.likely.as_ref(), |g| g.remote.as_ref());
         v["relay"] = json!(relay.map_or("main", String::as_str));
+        // (0.9.7: the game goes over both relays, joined, or would now: the launcher's lobby says so)
+        v["relay_split"] = json!(self.game_relay.as_ref().map_or(self.likely_split, |g| g.split.is_some()));
         v["members"] = json!(self.members.iter().map(|m| {
+            // (0.9.6: in a split game, the relay of that member's side)
+            let relay = relay.filter(|_| !self.game_relay.as_ref().map_or(false, |g| g.on_main_side(m.user.id)));
             let ping = relay.map_or(m.ping, |r| m.relay_pings.get(r).copied());
             let mut o = json!({"id": m.user.id, "name": m.user.name, "version": m.version,
                 "ready": m.ready || m.user.id == self.host, "ping": ping, "cpu": m.cpu});
@@ -366,6 +383,8 @@ pub struct Lobbies {
     pub launch_log: LaunchLog,
     /// (0.9.0) Which remote relays are on and up now (refreshed every few seconds from remote.rs), for the choice at a Launch
     pub policy: RelayPolicy,
+    /// (0.9.6) The split games' sockets to the remote relays (bridge.rs keeps them as the lobbies say)
+    pub legs: std::sync::Arc<bridge::Legs>,
 }
 
 pub struct NewLobby {
@@ -451,6 +470,7 @@ impl Lobbies {
             start_info: Vec::new(),
             game_relay: None,
             likely: None,
+            likely_split: false,
             auto: None,
         };
         lobby.push("joined", Some(host));
@@ -555,8 +575,18 @@ impl Lobbies {
         self.leave_saying(id, user_id, "left", false);
     }
 
+    /// (0.9.6) How many of a lobby's members have been heard at the main relay since its start began, and its legs
+    fn reach(&self, id: u64) -> Reach {
+        let Some(l) = self.map.get(&id) else { return Reach::default() };
+        let Some(at) = l.start_at else { return Reach::default() };
+        let (legs, legs_bound) = self.legs.count(id);
+        let since = |f: fn(&Member) -> Option<Instant>| l.members.iter().filter(|m| f(m).map_or(false, |t| t >= at)).count();
+        Reach { members: l.members.len(), at_main: since(|m| m.relay_at), sent: since(|m| m.data_at_main), legs, legs_bound }
+    }
+
     /// (0.8.2) `lost`: its launcher went silent (sweep), not a leaving: the line of a start it cancels says "timeout"
     fn leave_saying(&mut self, id: u64, user_id: i64, kind: &str, lost: bool) {
+        let reach = self.reach(id);
         let Some(l) = self.map.get_mut(&id) else { return };
         let Some(at) = l.members.iter().position(|m| m.user.id == user_id) else { return };
         let m = l.members.remove(at);
@@ -579,8 +609,8 @@ impl Lobbies {
         if l.starting && !l.in_game && (user_id != l.host || own) {
             if own {
                 l.host = 0;
-                l.game_relay = None;
             }
+            l.game_relay = None;  // (0.9.6: of every lobby; before, one with a host went on showing the relay of the start that ended)
             l.starting = false;
             l.unready_all();
             l.push_text("cancelled", None, Some(format!("{} left, so the game didn't start.", name)));
@@ -589,9 +619,11 @@ impl Lobbies {
         let closes = !own && ((user_id == l.host && !l.in_game) || l.members.is_empty());
         if let Some(e) = ended {
             self.launch_log.write(&e);
+            self.launch_log.write_reach(id, &e, reach);
         }
+        self.legs.look();
         if closes {
-            self.close(id);
+            self.close_with(id, reach);
         }
     }
 
@@ -732,8 +764,10 @@ impl Lobbies {
 
     /// (0.9.3) The server's own lobby starts (auto.rs beat): one of its players has the host's part from here on.
     pub fn begin_auto(&mut self, id: u64) {
+        // (0.9.6) the host by the relay this game takes (begin chooses it the same way)
+        let Some((relays, _)) = self.decide(id) else { return };
         let Some(l) = self.map.get_mut(&id).filter(|l| !l.closed && !l.starting && !l.in_game) else { return };
-        let Some(host) = auto::pick_host(l) else { return };
+        let Some(host) = auto::pick_host(l, &relays) else { return };
         l.host = host;
         if let Some(a) = &mut l.auto {
             *a = Auto { key: std::mem::take(&mut a.key), teams: std::mem::take(&mut a.teams), ..Default::default() };
@@ -768,33 +802,59 @@ impl Lobbies {
         if infos.len() == 1 {
             infos.push(infos[0].clone());
         }
-        let now = match remote::choose(&self.policy, &infos, Instant::now()).choice {
-            remote::Choice::Remote(r) => Some(r),
-            remote::Choice::Main => None,
+        let (now, split) = match remote::choose_split(&self.policy, &infos, Instant::now(), bridge::MAX_LEGS).choice {
+            remote::Choice::Remote(r) => (Some(r), false),
+            remote::Choice::Split { .. } => (None, true),
+            remote::Choice::Main => (None, false),
         };
-        if l.likely != now {
-            l.likely = now;
+        if l.likely != now || l.likely_split != split {
+            (l.likely, l.likely_split) = (now, split);
             l.push("stats", None);
         }
     }
 
+    // (0.9.6) The relay for a game of lobby `id` that begins now, and for a split one the remote relay's address
+    fn decide(&self, id: u64) -> Option<(remote::Decision, Option<std::net::SocketAddrV4>)> {
+        let infos: Vec<PingInfo> = self.map.get(&id)?.members.iter().map(Member::ping_info).collect();
+        // legs still free, over all games
+        let room = bridge::MAX_LEGS.saturating_sub(bridge::reserved(self));
+        let decision = remote::choose_split(&self.policy, &infos, Instant::now(), room);
+        let addr = match &decision.choice {
+            remote::Choice::Split { relay, .. } => self.policy.relays.iter().find(|r| &r.id == relay).and_then(|r| r.addr.parse().ok()),
+            _ => None,
+        };
+        if addr.is_none() && matches!(decision.choice, remote::Choice::Split { .. }) {
+            return Some((remote::choose(&self.policy, &infos, Instant::now()), None));  // (an address relays.json does not let in)
+        }
+        Some((decision, addr))
+    }
+
     // The start itself: the relay chosen, and every member's launcher told
     fn begin(&mut self, id: u64) {
-        let policy = self.policy.clone();
+        let Some((decision, addr)) = self.decide(id) else { return };
         let Some(l) = self.map.get_mut(&id) else { return };
         l.starting = true;
         l.launch_members = l.members.iter().map(|m| m.user.clone()).collect();
         l.start_at = Some(Instant::now());
         l.start_info = l.members.iter().map(|m| (m.version.clone(), m.launcher.clone())).collect();
         // (0.9.0) the relay for this game and its keys: before the launch event, so that the launchers find them when they ask
-        let infos: Vec<PingInfo> = l.members.iter().map(Member::ping_info).collect();
-        let decision = remote::choose(&policy, &infos, Instant::now());
         let users: Vec<i64> = l.members.iter().map(|m| m.user.id).collect();
-        l.game_relay = Some(GameRelay::new(&decision, &users));
+        l.game_relay = Some(GameRelay::begin(&decision, &users, addr));
         // (relay3) and how many members said they cannot reach it (no names in the log)
         let unreached = if decision.unreached.is_empty() { String::new() } else { format!("; {} member(s) cannot reach it", decision.unreached.len()) };
-        println!("sc64-server: lobby {} relay: {}{} ({}{})", id, match &decision.choice { remote::Choice::Main => "main", remote::Choice::Remote(r) => r.as_str() }, if decision.sealed { ", sealed" } else { ", plain" }, decision.why, unreached);
+        let which = match &decision.choice {
+            remote::Choice::Main => "main".to_string(),
+            remote::Choice::Remote(r) => r.clone(),
+            remote::Choice::Split { relay, main_side } => format!("main + {} (split: {} on main, {} on {})", relay, main_side.len(), users.len() - main_side.len(), relay),
+        };
+        // (0.9.6) and who measured a way to which relay, as counts: which side forced the choice
+        let mut pinged = format!("; pings: main {}/{}", l.members.iter().filter(|m| m.ping.is_some() && !m.main_unreachable).count(), users.len());
+        for r in &self.policy.relays {
+            pinged += &format!(", {} {}/{}", r.id, l.members.iter().filter(|m| m.relay_pings.contains_key(&r.id)).count(), users.len());
+        }
+        println!("sc64-server: lobby {} relay: {}{} ({}{}{})", id, which, if decision.sealed { ", sealed" } else { ", plain" }, decision.why, unreached, pinged);
         l.push("launch", None);
+        self.legs.look();
     }
 
     /// (U3, 2026-12-11) The host's draw, the first half of a Launch whose starts (the spawn value) or map (LobbyRandomMap)
@@ -821,6 +881,7 @@ impl Lobbies {
     /// A start that can't go on (a member's game found a problem, as another version or a missing map): everyone is
     /// back in the lobby, un-Ready, told why.
     pub fn cancel(&mut self, id: u64, user_id: i64, why: &str, closed: Option<launchlog::GameClosed>) -> Result<(), String> {
+        let reach = self.reach(id);
         let l = self.map.get_mut(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
         let who = l.member(user_id).map(|m| m.user.clone()).ok_or("You aren't in that lobby.")?;
         if !l.starting || l.in_game {
@@ -842,7 +903,9 @@ impl Lobbies {
         l.push_text("cancelled", Some(who), Some(if why.trim().is_empty() { "The game couldn't start.".into() } else { why }));
         if let Some(e) = ended {
             self.launch_log.write(&e);
+            self.launch_log.write_reach(id, &e, reach);
         }
+        self.legs.look();
         Ok(())
     }
 
@@ -877,6 +940,11 @@ impl Lobbies {
     }
 
     pub fn close(&mut self, id: u64) {
+        self.close_with(id, self.reach(id));
+    }
+
+    // (`reach`: as it was before the host's leaving that closes it)
+    fn close_with(&mut self, id: u64, reach: Reach) {
         let Some(l) = self.map.get_mut(&id) else { return };
         if l.closed {
             return;
@@ -891,7 +959,9 @@ impl Lobbies {
         let ended = l.end_start("lobby closed", Vec::new(), 0);
         if let Some(e) = ended {
             self.launch_log.write(&e);
+            self.launch_log.write_reach(id, &e, reach);
         }
+        self.legs.look();
     }
 
     /// The host's game started the battle: the lobby leaves the list, and nobody more may join.
@@ -942,8 +1012,10 @@ impl Lobbies {
         // (0.8.2) a start still going after launchlog::START_TIMEOUT is counted once, as a timeout, and left to go on
         let slow: Vec<u64> = self.map.values().filter(|l| l.starting && !l.in_game && l.start_at.map_or(false, |t| now.duration_since(t) > launchlog::START_TIMEOUT)).map(|l| l.id).collect();
         for id in slow {
+            let reach = self.reach(id);
             if let Some(e) = self.map.get_mut(&id).and_then(|l| l.end_start("timeout", Vec::new(), 0)) {
                 self.launch_log.write(&e);
+                self.launch_log.write_reach(id, &e, reach);
             }
         }
         self.kicked.retain(|_, (_, at)| now.duration_since(*at) < KICK_KEPT);
@@ -1022,6 +1094,7 @@ impl Lobbies {
             g.rekey(user.id);
         }
         l.push("rejoin", Some(user));
+        self.legs.look();
         Ok((ticket, game))
     }
 
