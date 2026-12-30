@@ -173,7 +173,12 @@ async fn password_reset(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectI
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
     good_password(&b.new)?;
-    let user = app.db.lock().unwrap().reset_user(b.name.trim(), &b.code).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "That name and reset code don't match (a code is good for a day, once).".into()))?;
+    // (0.9.8: with the name before a change too: the code is the account's; the answer says its name now)
+    let user = {
+        let db = app.db.lock().unwrap();
+        db.user_id(b.name.trim()).and_then(|u| db.reset_user(&u.name, &b.code))
+    }
+    .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "That name and reset code don't match (a code is good for a day, once).".into()))?;
     let new = b.new.clone();
     let hash = tokio::task::spawn_blocking(move || crate::hash_password(&new)).await.map_err(|e| bad(e.to_string()))?;
     let token = {
@@ -201,9 +206,10 @@ fn admin(app: &App, headers: &HeaderMap) -> Result<User, ApiError> {
 
 async fn admin_reset(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Named>) -> Res {
     let who = admin(&app, &headers)?;
-    let code = app.db.lock().unwrap().reset_code(b.name.trim()).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "No player has that name.".into()))?;
-    println!("sc64-server: {} made a reset code for {}", who.name, b.name.trim());
-    Ok(Json(json!({ "code": code, "for_hours": 24 })))
+    let target = crate::more::named(&app, &b.name)?;
+    let code = app.db.lock().unwrap().reset_code(&target.name).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "No player has that name.".into()))?;
+    println!("sc64-server: {} made a reset code for {}", who.name, target.name);
+    Ok(Json(json!({ "code": code, "for_hours": 24, "name": target.name })))
 }
 
 // --- crash reports ---

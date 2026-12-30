@@ -226,13 +226,16 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
                 let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
                 if stamp != seen {
                     seen = stamp;
-                    plans = match std::fs::read_to_string(&path) {
-                        Ok(t) => auto::plans(&t).unwrap_or_else(|e| {
-                            println!("sc64-server: auto-lobbies.json left out: {}", e);
-                            Vec::new()
-                        }),
-                        Err(_) => Vec::new(),
-                    };
+                    // (0.9.8: a file that can't be read or is no list changes nothing; one taken away ends them)
+                    let read = std::fs::read_to_string(&path);
+                    match read.map_err(|e| e.to_string()).and_then(|t| auto::plans(&t, &plans)) {
+                        Ok((list, wrong)) => {
+                            wrong.iter().for_each(|w| println!("sc64-server: auto-lobbies.json: {}", w));
+                            plans = list;
+                        }
+                        Err(_) if stamp.is_none() => plans = Vec::new(),
+                        Err(e) => println!("sc64-server: auto-lobbies.json not taken, the lobbies stay as they were: {}", e),
+                    }
                     println!("sc64-server: {} lobbies start by themselves", plans.len());
                 }
                 auto::beat(&mut app.lobbies.lock().unwrap(), &plans, std::time::Instant::now());

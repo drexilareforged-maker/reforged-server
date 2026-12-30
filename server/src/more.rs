@@ -69,6 +69,16 @@ pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
         .route("/api/v1/admin/maps/{id}", post(admin_map))
 }
 
+/// (0.9.8) The account an admin named, by the name it has now or one it had before
+pub(crate) fn named(app: &App, name: &str) -> Result<crate::db::User, ApiError> {
+    let name = name.trim();
+    let u = app.db.lock().unwrap().user_id(name).ok_or_else(|| not_found("No player has that name."))?;
+    if !u.name.eq_ignore_ascii_case(name) {
+        println!("sc64-server: {} is called {} now", name, u.name);
+    }
+    Ok(u)
+}
+
 fn forbidden(msg: &str) -> ApiError {
     ApiError(StatusCode::FORBIDDEN, msg.into())
 }
@@ -547,11 +557,10 @@ struct Mute {
 
 async fn admin_mute(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Mute>) -> Res {
     let who = admin(&app, &headers)?;
-    if !app.db.lock().unwrap().mute(b.name.trim(), b.hours.clamp(0, 24 * 365)) {
-        return Err(not_found("No player has that name."));
-    }
-    println!("sc64-server: {} muted {} for {} hours", who.name, b.name.trim(), b.hours);
-    Ok(Json(json!({ "ok": true })))
+    let target = named(&app, &b.name)?;
+    app.db.lock().unwrap().mute(&target.name, b.hours.clamp(0, 24 * 365));
+    println!("sc64-server: {} muted {} for {} hours", who.name, target.name, b.hours);
+    Ok(Json(json!({ "ok": true, "name": target.name })))
 }
 
 #[derive(Deserialize)]
@@ -565,8 +574,8 @@ struct Ban {
 
 async fn admin_ban(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Ban>) -> Res {
     let who = admin(&app, &headers)?;
-    let name = b.name.trim();
-    let target = app.db.lock().unwrap().user_id(name).ok_or_else(|| not_found("No player has that name."))?;
+    let target = named(&app, &b.name)?;
+    let name = &target.name;
     if target.id == who.id {
         return Err(bad("That's you."));
     }
@@ -579,7 +588,7 @@ async fn admin_ban(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Jso
         }
     }
     println!("sc64-server: {} banned {} ({})", who.name, name, if b.days > 0 { format!("{} days", b.days) } else { "for good".into() });
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "name": name })))
 }
 
 #[derive(Deserialize)]
@@ -589,10 +598,9 @@ struct Named {
 
 async fn admin_unban(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Named>) -> Res {
     admin(&app, &headers)?;
-    if !app.db.lock().unwrap().set_banned(b.name.trim(), false) {
-        return Err(not_found("No player has that name."));
-    }
-    Ok(Json(json!({ "ok": true })))
+    let target = named(&app, &b.name)?;
+    app.db.lock().unwrap().set_banned(&target.name, false);
+    Ok(Json(json!({ "ok": true, "name": target.name })))
 }
 
 #[derive(Deserialize)]

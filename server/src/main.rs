@@ -51,6 +51,17 @@ fn no_account(name: &str) -> ! {
     std::process::exit(1)
 }
 
+/// (0.9.8) The name the account called `name` has now; one it had before is found too, and said
+fn now_called(db: &Db, name: &str) -> String {
+    match db.user_id(name) {
+        Some(u) if !u.name.eq_ignore_ascii_case(name) => {
+            println!("{} is called {} now", name, u.name);
+            u.name
+        }
+        _ => name.to_string(),
+    }
+}
+
 fn fail(e: &str) -> ! {
     eprintln!("sc64-server: {}", e);
     std::process::exit(1)
@@ -180,9 +191,10 @@ fn main() {
             }
         }
         cmd @ ("ban" | "unban") => {
-            let name = words.get(1).unwrap_or_else(|| usage());
+            let db = open();
+            let name = &now_called(&db, words.get(1).unwrap_or_else(|| usage()));
             let days: i64 = opt("--days").map(|s| s.parse().unwrap_or_else(|_| usage())).unwrap_or(0);
-            let done = if cmd == "ban" { open().ban(name, days, &opt("--reason").unwrap_or_default()) } else { open().set_banned(name, false) };
+            let done = if cmd == "ban" { db.ban(name, days, &opt("--reason").unwrap_or_default()) } else { db.set_banned(name, false) };
             if done {
                 println!("{} {}{}", if cmd == "ban" { "banned" } else { "unbanned" }, name, if cmd == "ban" && days > 0 { format!(" for {} days", days) } else { String::new() });
             } else {
@@ -190,9 +202,10 @@ fn main() {
             }
         }
         cmd @ ("mute" | "unmute") => {
-            let name = words.get(1).unwrap_or_else(|| usage());
+            let db = open();
+            let name = &now_called(&db, words.get(1).unwrap_or_else(|| usage()));
             let hours: i64 = if cmd == "unmute" { 0 } else { opt("--hours").map(|s| s.parse().unwrap_or_else(|_| usage())).unwrap_or(24) };
-            if open().mute(name, hours) {
+            if db.mute(name, hours) {
                 println!("{} {}", if hours > 0 { format!("muted for {} hours:", hours) } else { "unmuted:".into() }, name);
             } else {
                 no_account(name);
@@ -200,7 +213,9 @@ fn main() {
         }
         "admin" => {
             let (Some(name), Some(on)) = (words.get(1), words.get(2)) else { usage() };
-            if open().set_admin(name, on == "on") {
+            let db = open();
+            let name = &now_called(&db, name);
+            if db.set_admin(name, on == "on") {
                 println!("{} is {}an admin", name, if on == "on" { "" } else { "no longer " });
             } else {
                 no_account(name);
@@ -339,8 +354,9 @@ fn main() {
             }
         }
         "reset-code" => {
-            let name = words.get(1).unwrap_or_else(|| usage());
-            match open().reset_code(name) {
+            let db = open();
+            let name = &now_called(&db, words.get(1).unwrap_or_else(|| usage()));
+            match db.reset_code(name) {
                 Some(code) => println!("{} sets a new password with the code {} (good for a day, once): the launcher's sign-in, Forgot your password?", name, code),
                 None => no_account(name),
             }

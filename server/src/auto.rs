@@ -7,10 +7,17 @@
 //                    "setup": { "options": {...}, "mods": [], "slots": [ { "kind": "open", "team": 1 }, ... ] } } ] }
 // In the game one of the players' PCs has the host's part, as always: the server picks it at the start (Lobby::host is 0 till then).
 // A launcher that doesn't know these lobbies is not shown them (api.rs list, `auto=1`).
+// (0.9.8, TODO 254) In place of "map" a lobby may have a NEW map each game, made on every player's PC from its name:
+//     "generate": { "version": "1.23.0", "options": ["ayeaf7ymaaaaaqca", ...] }
+// The options are the last part of a generated map's name, written by the generator itself (neroxis-generator --parse ...); one
+// of the list is drawn for each lobby, with a new random seed (Generate). Who is still making the map, or fetching a map or mod,
+// when the time to press Ready begins gets longer (until), and a map that can't be made is replaced (another_map).
+// A server before 0.9.8 drops its whole list over such an entry: give it a list without one.
 use crate::db::User;
 use crate::lobby::{Lobbies, Lobby, NewLobby, MODE_LAUNCHER};
 use crate::remote::{Choice, Decision, BRIDGE_MS};
 use crate::setup::Kind;
+use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -21,12 +28,105 @@ pub const COUNTDOWN: Duration = Duration::from_secs(8);
 pub const VOTED_OUT: &str = "The other players voted you out of this lobby.";
 pub const NOT_READY: &str = "You didn't press Ready in time.";
 const MOST: usize = 12;
+/// (0.9.8) Whose launcher says it is still getting the map or a mod has this long for it, from when it could begin (its joining, a
+/// new map); then READY_FOR. A launcher that can't say so of a map it makes (before 0.23.21) has MAKE_UNSAID in all.
+pub const GET_MOST: Duration = Duration::from_secs(300);
+pub const MAKE_UNSAID: Duration = Duration::from_secs(180);
+/// So many maps in a row that nobody in a lobby could make, then no more: the fault is their PCs'
+const OTHER_MAPS: u32 = 3;
+/// The one map generator the launchers have (launcher/content/mapgen-1.23.0.json)
+const GENERATOR: &str = "1.23.0";
+/// Its biomes whose every texture the original game has (mapgen.rs SAFE_BIOMES), by their number in a name: Desert, Frithen, Mars,
+/// Moonlight, Stones, Syrtis, Wonder, Crystalline. A name that leaves the biome to chance gets one of the other five in 5 of 13.
+const BIOMES: [u8; 8] = [1, 3, 4, 5, 7, 9, 11, 12];
+
+/// (0.9.8) Maps made anew for each lobby
+#[derive(Clone, Debug, PartialEq)]
+pub struct Generate {
+    pub options: Vec<String>,
+}
+
+fn b32(bytes: &[u8]) -> String {
+    let (mut out, mut bits, mut n) = (String::new(), 0u32, 0);
+    let letter = |v: u32| char::from(b"abcdefghijklmnopqrstuvwxyz234567"[(v & 31) as usize]);
+    for b in bytes {
+        bits = (bits << 8) | u32::from(*b);
+        n += 8;
+        while n >= 5 {
+            n -= 5;
+            out.push(letter(bits >> n));
+        }
+        bits &= (1 << n) - 1;
+    }
+    if n > 0 {
+        out.push(letter(bits << (5 - n)));
+    }
+    out
+}
+
+fn b32_read(s: &str) -> Option<Vec<u8>> {
+    let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
+    for c in s.bytes() {
+        bits = (bits << 5) | u32::from(match c {
+            b'a'..=b'z' => c - b'a',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => return None,
+        });
+        n += 5;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+            bits &= (1 << n) - 1;
+        }
+    }
+    // (the way the generator writes them, and no other: the name must be the same on every PC)
+    (b32(&out) == s).then_some(out)
+}
+
+impl Generate {
+    /// Err: what is wrong with it. The options are [starts, size / 64, teams, symmetry, biome, terrain, props, resources, reclaim density,
+    /// resource density]: starts as many as the lobby's, teams that share them, 5 to 20 km, a biome the game has.
+    fn read(v: &Value, spots: u32) -> Result<Generate, String> {
+        if v.get("version").and_then(Value::as_str) != Some(GENERATOR) {
+            return Err(format!("the launchers have map generator {} only", GENERATOR));
+        }
+        let options: Vec<String> = match v.get("options") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect(),
+            _ => Vec::new(),
+        };
+        if options.is_empty() || options.len() > 200 {
+            return Err("no options for its maps".into());
+        }
+        for o in &options {
+            let b = b32_read(o).filter(|b| b.len() == 10).ok_or(format!("\"{}\" isn't the options of a custom style", o))?;
+            if u32::from(b[0]) != spots {
+                return Err(format!("\"{}\" makes {} starts, the lobby has {}", o, b[0], spots));
+            }
+            if b[2] == 1 || (b[2] > 1 && spots % u32::from(b[2]) != 0) || !(4..=16).contains(&b[1]) {
+                return Err(format!("\"{}\" has teams or a size no map is made with", o));
+            }
+            if !BIOMES.contains(&b[4]) {
+                return Err(format!("\"{}\" has a biome the original game lacks", o));
+            }
+        }
+        Ok(Generate { options })
+    }
+
+    /// A new map's name: 8 random bytes are its seed
+    fn name(&self) -> String {
+        let mut r = rand::thread_rng();
+        format!("neroxis_map_generator_{}_{}_{}", GENERATOR, b32(&r.gen::<[u8; 8]>()), self.options[r.gen_range(0..self.options.len())])
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub key: String,
     pub name: String,
+    /// (empty: a new one for each lobby, `generate`)
     pub map: String,
+    pub generate: Option<Generate>,
     pub spots: u32,
     pub setup: Value,
 }
@@ -39,27 +139,93 @@ pub struct Auto {
     pub teams: Vec<u32>,
     /// Since when it could begin (every start taken, or the vote passed): the time to press Ready runs
     pub since: Option<Instant>,
+    /// (0.9.8) ... and when it runs out
+    pub until: Option<Instant>,
     /// When it starts: everyone is Ready
     pub go: Option<Instant>,
     /// Who votes to begin with the players there are, and who votes whom out
     pub start: HashSet<i64>,
     pub out: HashMap<i64, HashSet<i64>>,
+    /// (0.9.8) Its map is made from its name: how the next is drawn, since when this one is the lobby's, how many before it nobody
+    /// could make, and whether someone failed with this one (the next players, once the lobby is empty, get another)
+    pub generate: Option<Generate>,
+    pub map_at: Option<Instant>,
+    pub others: u32,
+    pub doubted: bool,
 }
 
-/// The list's file, checked: what doesn't check out is left out and told.
-pub fn plans(text: &str) -> Result<Vec<Plan>, String> {
+/// The list's file, checked; and what of it doesn't check out, in words. (0.9.8) A lobby that doesn't is left out alone, and one of its
+/// key that runs already (`running`) goes on as it was. Err: it is no list at all.
+pub fn plans(text: &str, running: &[Plan]) -> Result<(Vec<Plan>, Vec<String>), String> {
     let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let mut out: Vec<Plan> = Vec::new();
-    for x in v.get("lobbies").and_then(Value::as_array).ok_or("no list of lobbies")?.iter().take(MOST) {
+    let (mut out, mut wrong): (Vec<Plan>, Vec<String>) = (Vec::new(), Vec::new());
+    let list = v.get("lobbies").and_then(Value::as_array).ok_or("no list of lobbies")?;
+    if list.len() > MOST {
+        wrong.push(format!("only the first {} lobbies are taken", MOST));
+    }
+    for x in list.iter().take(MOST) {
         let s = |k: &str| x.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
         let spots = x.get("spots").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let p = Plan { key: s("key"), name: s("name").chars().take(40).collect(), map: s("map"), spots, setup: x.get("setup").cloned().unwrap_or(Value::Null) };
-        if p.key.is_empty() || p.name.is_empty() || !crate::setup::valid_map(&p.map) || !(2..=crate::setup::MAX_SPOTS as u32).contains(&spots) || !p.setup.is_object() || out.iter().any(|o| o.key == p.key) {
-            return Err(format!("the lobby \"{}\" doesn't check out", p.key));
-        }
-        out.push(p);
+        let mut p = Plan { key: s("key"), name: s("name").chars().take(40).collect(), map: s("map"), generate: None, spots, setup: x.get("setup").cloned().unwrap_or(Value::Null) };
+        let made = x.get("generate").map(|g| Generate::read(g, spots));
+        let why = if p.key.is_empty() || p.name.is_empty() {
+            "it needs a key and a name".to_string()
+        } else if out.iter().any(|o| o.key == p.key) {
+            wrong.push(format!("the lobby \"{}\" is in it twice: the first is taken", p.key));
+            continue;
+        } else if !(2..=crate::setup::MAX_SPOTS as u32).contains(&spots) || !p.setup.is_object() {
+            "its spots or its setup are wrong".to_string()
+        } else if made.is_some() && !p.map.is_empty() {
+            "it has a map and \"generate\": one of them".to_string()
+        } else if let Some(Err(e)) = &made {
+            e.clone()
+        } else if made.is_none() && !crate::setup::valid_map(&p.map) {
+            "no such map".to_string()
+        } else {
+            p.generate = made.and_then(Result::ok);
+            out.push(p);
+            continue;
+        };
+        let before = running.iter().find(|r| !p.key.is_empty() && r.key == p.key);
+        wrong.push(format!("the lobby \"{}\" doesn't check out: {}{}", p.key, why, if before.is_some() { " (it goes on as it was)" } else { "" }));
+        out.extend(before.cloned());
     }
-    Ok(out)
+    Ok((out, wrong))
+}
+
+/// (0.9.8) By when everyone must be Ready, of a lobby that could begin since `since`: later for one who is still getting what the
+/// lobby needs. A launcher says when it lacks something ("need") and when it has it; one that can't make the map ("failed") gets no
+/// longer. One before 0.23.21 says nothing of a map that is made here, so its player gets a while from joining.
+fn ready_by(l: &Lobby, since: Instant) -> Instant {
+    let a = l.auto.as_ref();
+    let made = a.and_then(|a| a.generate.as_ref().and(a.map_at));
+    l.members.iter().filter(|m| !m.ready).fold(since + READY_FOR, |t, m| {
+        let from = made.map_or(m.joined, |at| at.max(m.joined));
+        let more = match &m.need {
+            Some(n) if n.how == "failed" => return t,
+            Some(_) => from + GET_MOST,
+            None if made.is_some() && !m.says_need => from + MAKE_UNSAID,
+            None => m.had_at.map_or(t, |h| h.min(from + GET_MOST) + READY_FOR),
+        };
+        t.max(more)
+    })
+}
+
+/// (0.9.8) Another map in place of one that can't be made: everyone's launcher makes it as it did the first
+fn another_map(l: &mut Lobby, now: Instant) {
+    let Some(name) = l.auto.as_ref().and_then(|a| a.generate.as_ref()).map(Generate::name) else { return };
+    println!("sc64-server: lobby {}: its map couldn't be made, another one: {}", l.id, name);
+    l.map = name.clone();
+    if let Some(s) = &mut l.setup {
+        s.map = name;
+        s.rev += 1;
+    }
+    for m in &mut l.members {
+        (m.ready, m.need, m.had_at) = (false, None, None);
+    }
+    let a = l.auto.as_mut().unwrap();
+    (a.map_at, a.doubted, a.since, a.until, a.go) = (Some(now), false, None, None, None);
+    l.push_text("newmap", None, None);
 }
 
 fn seated(l: &Lobby) -> Vec<i64> {
@@ -86,7 +252,7 @@ pub fn json(l: &Lobby) -> Value {
     let now = Instant::now();
     let left = |t: Option<Instant>, d: Duration| t.map(|t| (t + d).saturating_duration_since(now).as_secs());
     json!({
-        "key": a.key, "ready_in": if a.go.is_some() { None } else { left(a.since, READY_FOR) }, "go_in": a.go.map(|t| t.saturating_duration_since(now).as_secs()),
+        "key": a.key, "ready_in": if a.go.is_some() { None } else { left(a.until, Duration::ZERO) }, "go_in": a.go.map(|t| t.saturating_duration_since(now).as_secs()),
         "start": a.start, "need_start": need_start(l), "out": a.out.iter().map(|(k, v)| json!({ "user": k, "votes": v })).collect::<Vec<_>>(), "need_out": need_out(l),
     })
 }
@@ -149,19 +315,44 @@ pub fn beat(ls: &mut Lobbies, plans: &[Plan], now: Instant) {
         }
     }
     for p in plans.iter().filter(|p| !waiting.contains_key(&p.key)) {
-        let new = NewLobby { name: p.name.clone(), map: p.map.clone(), locked: false, max_players: p.spots, version: String::new(), mode: MODE_LAUNCHER, setup: Some(p.setup.clone()), faction: 0, resume: None };
-        ls.create_auto(new, &p.key);
+        let map = p.generate.as_ref().map_or_else(|| p.map.clone(), Generate::name);
+        let new = NewLobby { name: p.name.clone(), map, locked: false, max_players: p.spots, version: String::new(), mode: MODE_LAUNCHER, setup: Some(p.setup.clone()), faction: 0, resume: None };
+        let id = ls.create_auto(new, &p.key);
+        if let Some(a) = ls.map.get_mut(&id).and_then(|l| l.auto.as_mut()) {
+            (a.generate, a.map_at) = (p.generate.clone(), Some(now));
+        }
     }
     let mut slow: Vec<(u64, i64)> = Vec::new();
     let mut go: Vec<u64> = Vec::new();
+    let mut clock: Vec<u64> = Vec::new();
     for l in ls.map.values_mut().filter(|l| l.auto.is_some() && !l.closed && !l.in_game && !l.starting) {
+        // (0.9.8) nobody there can make its map, or someone failed with it and all have left: another one
+        let failed = |m: &crate::lobby::Member| m.need.as_ref().map_or(false, |n| n.how == "failed");
+        if let Some(a) = l.auto.as_mut().filter(|a| a.generate.is_some()) {
+            if l.members.is_empty() {
+                a.others = 0;
+            }
+            if if l.members.is_empty() { a.doubted } else { a.others < OTHER_MAPS && l.members.iter().all(failed) } {
+                a.others += 1;
+                another_map(l, now);
+            }
+        }
         let need = need_start(l);
         let armies = l.setup.as_ref().map_or(0, |s| s.armies());
         let sit = seated(l);
         let ready = l.members.iter().all(|m| m.ready);
         let late: Vec<i64> = l.members.iter().filter(|m| !m.ready).map(|m| m.user.id).collect();
         let is_full = full(l);
+        let by = l.auto.as_ref().and_then(|a| a.since).map(|s| ready_by(l, s));
         let a = l.auto.as_mut().unwrap();
+        // (0.9.8: the clock can get longer at once; shorter, it leaves READY_FOR from now at the most, and no jump to its end)
+        if let (Some(by), Some(was)) = (by, a.until) {
+            let to = if by > was { by } else { by.max(was.min(now + READY_FOR)) };
+            if to != was {
+                a.until = Some(to);
+                clock.push(l.id);
+            }
+        }
         a.start.retain(|u| sit.contains(u));
         let can = !sit.is_empty() && (is_full || (armies >= 2 && a.start.len() >= need));
         let mut told: Option<&str> = None;
@@ -169,9 +360,8 @@ pub fn beat(ls: &mut Lobbies, plans: &[Plan], now: Instant) {
             if a.since.is_some() {
                 told = Some("waits");
             }
-            a.since = None;
-            a.go = None;
-        } else if let Some(since) = a.since {
+            (a.since, a.until, a.go) = (None, None, None);
+        } else if a.since.is_some() {
             match (ready, a.go) {
                 (true, None) => {
                     a.go = Some(now + COUNTDOWN);
@@ -181,21 +371,30 @@ pub fn beat(ls: &mut Lobbies, plans: &[Plan], now: Instant) {
                 (false, Some(_)) => {
                     // (someone took their Ready back: they have the whole time again)
                     a.go = None;
-                    a.since = Some(now);
+                    (a.since, a.until) = (Some(now), Some(now + READY_FOR));
                     told = Some("ready");
                 }
-                (false, None) if now.saturating_duration_since(since) >= READY_FOR => slow.extend(late.iter().map(|u| (l.id, *u))),
+                (false, None) if a.until.map_or(false, |t| now >= t) => slow.extend(late.iter().map(|u| (l.id, *u))),
                 _ => {}
             }
         } else {
-            a.since = Some(now);
+            (a.since, a.until) = (Some(now), Some(now + READY_FOR));
             told = Some("ready");
         }
         if let Some(t) = told {
             l.push_text("auto", None, Some(t.to_string()));
         }
     }
+    // (the members' launchers ask again and see the clock: an event of a kind the ones before 0.23.21 pass over)
+    for id in clock {
+        if let Some(l) = ls.map.get_mut(&id) {
+            l.push_text("clock", None, None);
+        }
+    }
     for (id, user) in slow {
+        if let Some(a) = ls.map.get_mut(&id).and_then(|l| l.auto.as_mut()) {
+            a.doubted = true;
+        }
         ls.send_away(id, user, NOT_READY, now);
     }
     for id in go {
@@ -248,7 +447,7 @@ mod tests {
         User { id, name: format!("P{}", id) }
     }
     fn made() -> (Lobbies, Vec<Plan>, u64, Instant) {
-        let p = plans(LIST).unwrap();
+        let p = plans(LIST, &[]).unwrap().0;
         let (mut ls, now) = (Lobbies::default(), Instant::now());
         beat(&mut ls, &p, now);
         let id = *ls.map.keys().next().unwrap();
@@ -477,8 +676,223 @@ mod tests {
 
     #[test]
     fn a_list_that_does_not_check_out_is_refused() {
-        assert!(plans("{}").is_err());
-        assert!(plans(r#"{ "lobbies": [ { "key": "a", "name": "A", "map": "../x", "spots": 4, "setup": {} } ] }"#).is_err());
-        assert_eq!(plans(r#"{ "lobbies": [] }"#).unwrap().len(), 0);
+        assert!(plans("{}", &[]).is_err());
+        assert!(plans("{ \"lobbies\": [", &[]).is_err());
+        assert_eq!(plans(r#"{ "lobbies": [] }"#, &[]).unwrap(), (vec![], vec![]));
+    }
+
+    // (0.9.8, TODO 254)
+    const MADE: &str = r#"{ "key": "new", "name": "3 vs 3: a new generated map", "spots": 6, "generate": { "version": "1.23.0", "options": ["ayeaf7ymaaaaaqca", "ayeaf7ylbmaaaqca"] }, "setup": { "options": {},
+        "slots": [ { "team": 1 }, { "team": 2 }, { "team": 1 }, { "team": 2 }, { "team": 1 }, { "team": 2 } ] } }"#;
+    fn list(l: &[&str]) -> String {
+        format!("{{ \"lobbies\": [ {} ] }}", l.join(", "))
+    }
+    fn made_map() -> (Lobbies, Vec<Plan>, u64, Instant) {
+        let p = plans(&list(&[MADE]), &[]).unwrap().0;
+        let (mut ls, now) = (Lobbies::default(), Instant::now());
+        beat(&mut ls, &p, now);
+        let id = *ls.map.keys().next().unwrap();
+        (ls, p, id, now)
+    }
+    fn need(ls: &mut Lobbies, id: u64, u: i64, how: &str) {
+        ls.member_change(id, u, &json!({ "need": { "map": how != "", "how": how } })).unwrap();
+    }
+    fn map(ls: &Lobbies, id: u64) -> String {
+        ls.map[&id].setup.as_ref().unwrap().map.clone()
+    }
+    fn ready_in(l: &Lobby, now: Instant) -> u64 {
+        l.auto.as_ref().unwrap().until.unwrap().duration_since(now).as_secs()
+    }
+
+    #[test]
+    fn one_bad_lobby_is_left_out_alone_and_one_that_runs_goes_on() {
+        let good = r#"{ "key": "a", "name": "A", "map": "SCMP_009", "spots": 4, "setup": {} }"#;
+        let bad = |x: &str| {
+            let (p, wrong) = plans(&list(&[x, good]), &[]).unwrap();
+            assert_eq!((p.len(), p[0].key.as_str(), wrong.len()), (1, "a", 1), "{}", x);
+            wrong[0].clone()
+        };
+        bad(r#"{ "key": "b", "name": "B", "map": "../x", "spots": 4, "setup": {} }"#);
+        bad(r#"{ "key": "b", "name": "B", "spots": 4, "setup": {} }"#);
+        bad(r#"{ "key": "b", "name": "B", "map": "SCMP_009", "spots": 40, "setup": {} }"#);
+        for (what, to, said) in [("1.23.0", "1.24.0", "1.23.0 only"), ("ayeaf7ymaaaaaqca", "ayeae", "options"), ("ayeaf7ymaaaaaqca", "AYEAF7YMAAAAAQCA", "options"), ("ayeaf7ymaaaaaqca", "../../x", "options"),
+                                 ("ayeaf7ymaaaaaqca", "ayeaf7yaaaaaaqca", "biome"), ("\"spots\": 6", "\"spots\": 8", "6 starts"), ("\"spots\"", "\"map\": \"SCMP_009\", \"spots\"", "one of them")] {
+            assert!(MADE.contains(what));
+            let why = bad(&MADE.replace(what, to));
+            assert!(why.contains(said), "{}: {}", to, why);
+        }
+        assert!(plans(&list(&[good, good]), &[]).unwrap().1[0].contains("twice"));
+        // the one of that key that runs is kept, as it was
+        let running = plans(&list(&[MADE]), &[]).unwrap().0;
+        let (p, wrong) = plans(&list(&[&MADE.replace("ayeaf7ymaaaaaqca", "x"), good]), &running).unwrap();
+        assert_eq!((p.len(), &p[0], wrong.len()), (2, &running[0], 1));
+        // one string in place of a list
+        assert_eq!(plans(&list(&[&MADE.replace(r#"["ayeaf7ymaaaaaqca", "ayeaf7ylbmaaaqca"]"#, r#""ayeaf7ymaaaaaqca""#)]), &[]).unwrap().0[0].generate.as_ref().unwrap().options.len(), 1);
+    }
+
+    // (what the generator itself wrote for these seeds and choices: neroxis-generator 1.23.0 --parse, 2026-12-30)
+    #[test]
+    fn names_are_written_as_the_generator_writes_them() {
+        assert_eq!(b32(&12345u64.to_be_bytes()), "aaaaaaaaaayds");
+        assert_eq!(b32(&[6, 8, 2, 255, 4, 0, 0, 0, 64, 64]), OPT_MARS);
+        assert_eq!(b32_read(OPT_MARS).unwrap(), [6, 8, 2, 255, 4, 0, 0, 0, 64, 64]);
+        assert!(b32_read("ayeaf7ymaaaaaqcb").is_some() && b32_read("aicaf").is_none(), "a last letter with bits that belong to nothing");
+        for _ in 0..200 {
+            let n = Generate { options: vec![OPT_MARS.into()] }.name();
+            let p: Vec<&str> = n.split('_').collect();
+            assert_eq!((p.len(), p[3], p[4].len(), p[5]), (6, "1.23.0", 13, OPT_MARS));
+            assert!(crate::setup::valid_map(&n) && b32_read(p[4]).unwrap().len() == 8);
+        }
+    }
+    const OPT_MARS: &str = "ayeaf7yeaaaaaqca";
+
+    #[test]
+    fn a_new_map_each_game_and_the_same_while_it_waits() {
+        let (mut ls, p, id, now) = made_map();
+        let first = map(&ls, id);
+        assert!(first.starts_with("neroxis_map_generator_1.23.0_") && (first.ends_with("_ayeaf7ymaaaaaqca") || first.ends_with("_ayeaf7ylbmaaaqca")));
+        assert_eq!(ls.map[&id].summary()["map"], first.as_str());
+        for i in 1..=6 {
+            ls.join(id, u(i), MODE_LAUNCHER, "ui-109", 1).unwrap();
+        }
+        ls.leave(id, 6);
+        beat(&mut ls, &p, at(now, 1));
+        ls.join(id, u(6), MODE_LAUNCHER, "ui-109", 1).unwrap();
+        ready(&mut ls, id, &[1, 2, 3, 4, 5, 6]);
+        beat(&mut ls, &p, at(now, 2));
+        beat(&mut ls, &p, at(now, 3));
+        assert_eq!(map(&ls, id), first);
+        beat(&mut ls, &p, at(now, 12));
+        assert!(ls.map[&id].starting);
+        // a start called off: the same map for the same players
+        ls.cancel(id, 2, "The game was closed.", None).unwrap();
+        beat(&mut ls, &p, at(now, 13));
+        assert_eq!(map(&ls, id), first);
+        ready(&mut ls, id, &[1, 2, 3, 4, 5, 6]);
+        beat(&mut ls, &p, at(now, 14));
+        beat(&mut ls, &p, at(now, 15));
+        beat(&mut ls, &p, at(now, 24));
+        ls.launched(id);
+        beat(&mut ls, &p, at(now, 25));
+        let next = ls.map.values().find(|l| !l.in_game).unwrap();
+        assert_ne!(next.setup.as_ref().unwrap().map, first);
+        assert_eq!(next.setup.as_ref().unwrap().slots.iter().map(|s| s.team).collect::<Vec<_>>(), [1, 2, 1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn who_is_still_making_the_map_has_longer_and_is_not_sent_away() {
+        let (mut ls, p, id, _) = made_map();
+        for i in 1..=6 {
+            ls.join(id, u(i), MODE_LAUNCHER, "ui-109", 1).unwrap();
+            need(&mut ls, id, i, "make");
+        }
+        for i in 1..=5 {
+            need(&mut ls, id, i, "");
+        }
+        ready(&mut ls, id, &[1, 2, 3, 4, 5]);
+        let now = Instant::now();
+        beat(&mut ls, &p, now);
+        beat(&mut ls, &p, at(now, 1));
+        assert!((298..=300).contains(&ready_in(&ls.map[&id], now)), "{}", ready_in(&ls.map[&id], now));
+        assert_eq!(ls.map[&id].events.last().unwrap().kind, "clock");
+        beat(&mut ls, &p, at(now, 200));
+        assert_eq!(ls.map[&id].members.len(), 6);
+        // the map is there: a minute from then (`had_at` is the real clock: 0 here), and the clock never jumps to its end
+        need(&mut ls, id, 6, "");
+        beat(&mut ls, &p, at(now, 201));
+        assert_eq!(ready_in(&ls.map[&id], now), 261);
+        beat(&mut ls, &p, at(now, 260));
+        assert_eq!(ls.map[&id].members.len(), 6);
+        beat(&mut ls, &p, at(now, 261));
+        assert_eq!(ls.map[&id].members.len(), 5);
+        // one who makes it for ever: five minutes and not more
+        ls.join(id, u(6), MODE_LAUNCHER, "ui-109", 1).unwrap();
+        need(&mut ls, id, 6, "make");
+        beat(&mut ls, &p, at(now, 262));
+        beat(&mut ls, &p, at(now, 263));
+        beat(&mut ls, &p, at(now, 299));
+        assert_eq!(ls.map[&id].members.len(), 6);
+        beat(&mut ls, &p, at(now, 323));
+        assert_eq!(ls.map[&id].members.len(), 5);
+    }
+
+    #[test]
+    fn a_launcher_that_says_nothing_of_the_map_it_makes_gets_a_while() {
+        let (mut ls, p, id, _) = made_map();
+        for i in 1..=6 {
+            ls.join(id, u(i), MODE_LAUNCHER, "ui-109", 1).unwrap();
+        }
+        need(&mut ls, id, 1, "");
+        ready(&mut ls, id, &[1, 2, 3, 4, 5]);
+        let now = Instant::now();
+        beat(&mut ls, &p, now);
+        beat(&mut ls, &p, at(now, 1));
+        assert!((178..=180).contains(&ready_in(&ls.map[&id], now)));
+        beat(&mut ls, &p, at(now, 170));
+        assert_eq!(ls.map[&id].members.len(), 6);
+        beat(&mut ls, &p, at(now, 181));
+        assert_eq!(ls.map[&id].members.len(), 5);
+        assert_eq!(ls.kicked_from(id, 6).as_deref(), Some(NOT_READY));
+        // a map of the game's own: a minute, as ever, and longer for one who fetches it from the vault
+        let (mut ls, p, id, _) = made();
+        for i in 1..=4 {
+            ls.join(id, u(i), MODE_LAUNCHER, "ui-108", 1).unwrap();
+        }
+        let now = Instant::now();
+        beat(&mut ls, &p, now);
+        beat(&mut ls, &p, at(now, 1));
+        assert_eq!(ready_in(&ls.map[&id], now), 60);
+        need(&mut ls, id, 3, "vault");
+        beat(&mut ls, &p, at(now, 2));
+        assert!(ready_in(&ls.map[&id], now) >= 298);
+    }
+
+    #[test]
+    fn a_map_nobody_can_make_is_replaced() {
+        let (mut ls, p, id, now) = made_map();
+        let mut maps = vec![map(&ls, id)];
+        ls.join(id, u(1), MODE_LAUNCHER, "ui-109", 1).unwrap();
+        ls.join(id, u(2), MODE_LAUNCHER, "ui-109", 1).unwrap();
+        for round in 0..6 {
+            need(&mut ls, id, 1, "make");
+            need(&mut ls, id, 2, "failed");
+            beat(&mut ls, &p, at(now, round));
+            assert_eq!(&map(&ls, id), maps.last().unwrap(), "one of two failed");
+            need(&mut ls, id, 1, "failed");
+            beat(&mut ls, &p, at(now, round));
+            if &map(&ls, id) != maps.last().unwrap() {
+                maps.push(map(&ls, id));
+                assert_eq!(ls.map[&id].events.last().unwrap().kind, "newmap");
+            }
+        }
+        assert_eq!(maps.len(), 4, "three others, then no more");
+        // the next players find another one
+        ls.leave(id, 1);
+        ls.leave(id, 2);
+        beat(&mut ls, &p, at(now, 9));
+        assert!(!maps.contains(&map(&ls, id)));
+        let same = map(&ls, id);
+        beat(&mut ls, &p, at(now, 10));
+        ls.join(id, u(3), MODE_LAUNCHER, "ui-109", 1).unwrap();
+        ls.leave(id, 3);
+        beat(&mut ls, &p, at(now, 11));
+        assert_eq!(map(&ls, id), same, "nothing was wrong with this one");
+    }
+
+    // The lists to be used, as files: SC64_AUTO_LIST=<file>;<file> cargo test --release the_lists -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn the_lists_check_out() {
+        for f in std::env::var("SC64_AUTO_LIST").unwrap().split(';') {
+            let (p, wrong) = plans(&std::fs::read_to_string(f).unwrap(), &[]).unwrap();
+            assert!(wrong.is_empty(), "{:?}", wrong);
+            let mut ls = Lobbies::default();
+            beat(&mut ls, &p, Instant::now());
+            assert_eq!(ls.map.len(), p.len());
+            for l in ls.map.values() {
+                let s = l.setup.as_ref().unwrap();
+                println!("LIST {} | {} | {} | {} | teams {:?} | {}", f, l.auto.as_ref().unwrap().key, l.name, s.map, s.slots.iter().map(|x| x.team).collect::<Vec<_>>(), json!(s.options));
+            }
+        }
     }
 }

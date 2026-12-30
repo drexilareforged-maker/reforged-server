@@ -132,6 +132,13 @@ What the launchers' new calls are is listed at the top of `src/more.rs`. What ch
 - **The log:** `lobby N relay: main + moscow (split: 6 on main, 3 on moscow), sealed (...)`. A start that ends without a battle is followed by `lobby N start ended (<class>): 5 of 9 member(s) bound at the main relay, 6 of 6 leg(s) bound at the remote relay, 5 sent game packets through the main relay` (counts only; `launch-stats.log` is as it was). Every start also says what its relay was chosen from: `lobby N pings: 9 members, 6 to main, 6 to moscow; 3 said main is unreachable, 0 too old for sealed traffic`.
 - **What it needs:** UDP from this server to the remote relay's port, and the answers back; no port opens. If the last number in that line stays 0, that way is shut. At most 256 such sockets over all games (`MAX_LEGS`); a game that would need more is not split.
 
+## 0.9.8 (2026-12-30): a player changes their name
+
+- **`POST /api/v1/me/name {name, password}`**, once in 30 days, by the rules of sign-up; not in a lobby, a game, the 1v1 queue, or while a battle can still be gone back into.
+- **The old name stays kept for its account for good** (the table `old_names`, made at the first start; nothing else in the database changes). Nobody else can sign up with it or take it. An older server program does not read that table: put back, it would let an old name be taken.
+- **Follow the account:** friends, blocks, private chats, bans, mutes, ratings, boards, uploads, reports. **Stay as they were:** the names in chat lines said before, in old games and in replays; such a name still opens the player's page, which says "formerly" for 60 days.
+- **Admin commands** (`ban`, `mute`, `admin`, `reset-code`, ...) take an old name too, and say what the account is called now.
+
 ## The rest of Reforged
 
 The game: [Reforged-Alliance](https://github.com/drexilareforged-maker/Reforged-Alliance). The launcher:

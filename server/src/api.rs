@@ -3,7 +3,8 @@
 //   POST /api/v1/signup   {invite, name, password}       -> {token, user}
 //   POST /api/v1/signin   {name, password}               -> {token, user}
 //   POST /api/v1/signout
-//   GET  /api/v1/me                                      -> {user, lobby}
+//   POST /api/v1/me/name  {name, password}               -> {user, name_from}   (0.9.8) a new name, once in 30 days
+//   GET  /api/v1/me                                      -> {user, lobby, name_from: when the name may change again, 0 now}
 //   GET  /api/v1/lobbies                                 the lobby list: open lobbies only
 //   GET  /api/v1/lobbies/{id}/view                       (0.7.1) one open lobby's starts, options and mods, before joining
 //   POST /api/v1/lobbies  {name, map, locked, max_players, version}   -> {lobby (with its code), ticket}
@@ -84,6 +85,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/signin", post(signin))
         .route("/api/v1/signout", post(signout))
         .route("/api/v1/me", get(me))
+        .route("/api/v1/me/name", post(change_name))
         .route("/api/v1/lobbies", get(list).post(create))
         .route("/api/v1/lobbies/join", post(join))
         .route("/api/v1/lobbies/{id}/leave", post(leave))
@@ -289,7 +291,14 @@ async fn signin(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Sock
     if too_many_tries(&app, client_ip(peer, &headers)) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
-    let found = app.db.lock().unwrap().user_by_name(b.name.trim());
+    // (0.9.8) a name its account gave up signs nobody in; who knows the password is told the name it has now
+    let (found, renamed) = {
+        let db = app.db.lock().unwrap();
+        match db.user_by_name(b.name.trim()) {
+            Some(f) => (Some(f), false),
+            None => (db.user_id(b.name.trim()).and_then(|u| db.user_by_name(&u.name)), true),
+        }
+    };
     let wrong = || ApiError(StatusCode::UNAUTHORIZED, "That name and password don't match.".into());
     let Some((user, hash, banned_why)) = found else {
         // (the same time as a real check, so a wrong name isn't told apart by its answer's speed)
@@ -300,6 +309,9 @@ async fn signin(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Sock
     let ok = tokio::task::spawn_blocking(move || crate::verify_password(&password, &hash)).await.unwrap_or(false);
     if !ok {
         return Err(wrong());
+    }
+    if renamed {
+        return Err(ApiError(StatusCode::FORBIDDEN, format!("This account's name was changed: it is {} now. Sign in with that name.", user.name)));
     }
     if let Some(why) = banned_why {
         return Err(ApiError(StatusCode::FORBIDDEN, why));
@@ -315,6 +327,48 @@ async fn signout(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+struct NameChange {
+    name: String,
+    password: String,
+}
+
+// (0.9.8, TODO 293) A signed-in account's new name. Not while other players' games or lobbies hold the one it has.
+async fn change_name(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(b): Json<NameChange>) -> Res {
+    let user = auth(&app, &headers)?;
+    if too_many_tries(&app, client_ip(peer, &headers)) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
+    }
+    let hash = app.db.lock().unwrap().password_hash(user.id).unwrap_or_default();
+    if !tokio::task::spawn_blocking(move || crate::verify_password(&b.password, &hash)).await.unwrap_or(false) {
+        return Err(ApiError(StatusCode::UNAUTHORIZED, "That isn't your password now.".into()));
+    }
+    let name = b.name.trim();
+    if !valid_name(name) {
+        return Err(bad("A name is 3 to 20 letters, digits, _ or -."));
+    }
+    crate::safety::name_allowed(&app.data, name).map_err(bad)?;
+    if app.queue.lock().unwrap().list.iter().any(|q| q.user.id == user.id && q.matched.is_none()) {
+        return Err(bad("Leave the 1v1 queue first, then change your name."));
+    }
+    {
+        let l = app.lobbies.lock().unwrap();
+        if let Some(x) = l.lobby_of(user.id).and_then(|id| l.map.get(&id)) {
+            return Err(bad(if x.in_game || x.starting { "You're in a game: change your name after it." } else { "Leave your lobby first, then change your name." }));
+        }
+        if !l.rejoinable(user.id).is_empty() {
+            return Err(bad("Your battle is still under way and you can go back into it: change your name after it."));
+        }
+    }
+    let (new, from) = {
+        let mut db = app.db.lock().unwrap();
+        let new = db.rename(user.id, name).map_err(bad)?;
+        (new, db.name_from(user.id))
+    };
+    println!("sc64-server: {} is called {} now ({})", user.name, new.name, new.id);
+    Ok(Json(json!({ "user": new, "name_from": from })))
+}
+
 async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
     let user = auth(&app, &headers)?;
     let mut lobby = {
@@ -322,11 +376,11 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
         l.lobby_of(user.id).and_then(|id| l.map.get(&id)).map(|l| l.detail()).unwrap_or(Value::Null)
     };
     crate::more::rate_lobby(&app, &mut lobby);
-    let (admin, muted, rating) = {
+    let (admin, muted, rating, name_from) = {
         let db = app.db.lock().unwrap();
-        (db.is_admin(user.id), db.muted_until(user.id), db.rating(user.id))
+        (db.is_admin(user.id), db.muted_until(user.id), db.rating(user.id), db.name_from(user.id))
     };
-    Ok(Json(json!({ "user": user, "lobby": lobby, "admin": admin, "muted_until": muted, "rating": rating.0.shown(), "rated": rating.1,
+    Ok(Json(json!({ "user": user, "lobby": lobby, "admin": admin, "muted_until": muted, "rating": rating.0.shown(), "rated": rating.1, "name_from": name_from,
                     "notice": crate::more::notice_json(&app) })))
 }
 

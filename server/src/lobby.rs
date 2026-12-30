@@ -49,6 +49,10 @@ pub struct Member {
     /// (server 0.7.9) What its launcher says this PC lacks for the lobby: the map and the sim mods (by name), and how it
     /// is getting them ("vault", "host", or not at all); shown to everyone, so the lobby says WHO is missing what
     pub need: Option<Need>,
+    /// (0.9.8, auto.rs ready_by) When it came in, whether its launcher has ever said a "need", and when it last had all again
+    pub joined: Instant,
+    pub says_need: bool,
+    pub had_at: Option<Instant>,
     /// (server 0.8.2) Its launcher's version, as its launcher says it with its ping and PC speed ({ "stats": { "launcher" } },
     /// once after it enters a lobby; "" from an older launcher)
     pub launcher: String,
@@ -92,6 +96,9 @@ impl Need {
         let how = match v.get("how").and_then(Value::as_str) {
             Some("vault") => "vault",
             Some("host") => "host",
+            // (0.9.8: a generated map: this PC makes it, or could not)
+            Some("make") => "make",
+            Some("failed") => "failed",
             _ => "",
         }
         .to_string();
@@ -114,7 +121,7 @@ impl Member {
     }
 
     fn new(user: User, ticket: [u8; 16], version: String) -> Member {
-        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None, launcher: String::new(), relay_proto: 0, relay_pings: HashMap::new(), main_unreachable: false, relay_at: None, data_at_main: None, data_since: None, answered_at_main: None, deaf: false, heard_by_leg: None }
+        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None, joined: Instant::now(), says_need: false, had_at: None, launcher: String::new(), relay_proto: 0, relay_pings: HashMap::new(), main_unreachable: false, relay_at: None, data_at_main: None, data_since: None, answered_at_main: None, deaf: false, heard_by_leg: None }
     }
 }
 
@@ -600,6 +607,9 @@ impl Lobbies {
         l.push(kind, Some(m.user));
         let mut ended = None;
         auto::left(l, user_id);
+        if let Some(a) = l.auto.as_mut().filter(|_| m.need.as_ref().map_or(false, |n| n.how == "failed")) {
+            a.doubted = true;
+        }
         let own = l.auto.is_some() && !l.in_game;  // (0.9.3: the server's own lobby stays, whoever leaves it)
         if own && l.members.is_empty() {
             // (2026-12-28, a player: two empty lobbies still said "Build ui-100" three updates later, and every newer launcher warned
@@ -694,7 +704,11 @@ impl Lobbies {
             let l = self.map.get_mut(&id).filter(|l| !l.closed).ok_or("That lobby has closed.")?;
             let m = l.member_mut(user_id).ok_or("You aren't in that lobby.")?;
             let now = Need::from_op(need);
+            m.says_need = true;
             if m.need != now {
+                if now.is_none() {
+                    m.had_at = Some(Instant::now());
+                }
                 m.need = now;
                 let user = m.user.clone();
                 l.push("need", Some(user));
@@ -770,7 +784,7 @@ impl Lobbies {
         let Some(host) = auto::pick_host(l, &relays) else { return };
         l.host = host;
         if let Some(a) = &mut l.auto {
-            *a = Auto { key: std::mem::take(&mut a.key), teams: std::mem::take(&mut a.teams), ..Default::default() };
+            *a = Auto { key: std::mem::take(&mut a.key), teams: std::mem::take(&mut a.teams), generate: a.generate.take(), map_at: a.map_at, ..Default::default() };
         }
         println!("sc64-server: lobby {} starts by itself, {} players", id, l.members.len());
         self.begin(id);
@@ -891,6 +905,9 @@ impl Lobbies {
         l.game_relay = None;
         if l.auto.is_some() {
             l.host = 0;
+        }
+        if let Some(a) = &mut l.auto {
+            a.doubted = true;  // (0.9.8: a generated map whose game did not start is not kept for the next players)
         }
         l.unready_all();
         let why: String = why.chars().filter(|c| !c.is_control()).take(CHAT_LEN).collect();

@@ -103,7 +103,7 @@ fn u(id: i64) -> User { User { id, name: format!("P{}", id) } }
 #[test]
 fn the_host_counts_the_watchers_too() {
     let list = r#"{ "lobbies": [ { "key": "duel", "name": "Duel", "map": "SCMP_013", "spots": 2, "setup": { "options": {}, "mods": [], "slots": [ { "kind": "open", "team": 1 }, { "kind": "open", "team": 2 } ] } } ] }"#;
-    let p = auto::plans(list).unwrap();
+    let p = auto::plans(list, &[]).unwrap().0;
     let (mut ls, now) = (Lobbies::default(), Instant::now());
     ls.policy = pol();
     auto::beat(&mut ls, &p, now);

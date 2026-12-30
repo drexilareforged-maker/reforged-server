@@ -7,6 +7,10 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const TOKEN_DAYS: i64 = 30;
+/// (0.9.8) A name is changed once in this time at most (the first change at any time)
+pub const NAME_EVERY: i64 = 30 * 86_400;
+/// (0.9.8) A player's page says "formerly" for this long after a change
+pub const FORMERLY: i64 = 60 * 86_400;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct User {
@@ -63,6 +67,14 @@ CREATE TABLE IF NOT EXISTS replays (
     created INTEGER NOT NULL,
     game TEXT UNIQUE
 );
+-- (0.9.8) the names accounts had before, and until when: kept for their account for good, nobody else takes one
+CREATE TABLE IF NOT EXISTS old_names (
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS old_names_name ON old_names (name);
+CREATE INDEX IF NOT EXISTS old_names_user ON old_names (user_id, at);
 ";
 
 pub fn now() -> i64 {
@@ -148,7 +160,8 @@ impl Db {
             }
         }
         let taken: Option<i64> = tx.query_row("SELECT id FROM users WHERE name = ?1", params![name], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-        if taken.is_some() {
+        let kept: Option<i64> = tx.query_row("SELECT user_id FROM old_names WHERE name = ?1", params![name], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        if taken.is_some() || kept.is_some() {
             return Err("That name is taken.".into());
         }
         tx.execute("INSERT INTO users (name, pass, created, invite) VALUES (?1, ?2, ?3, ?4)", params![name, pass_hash, now(), invite])
@@ -159,6 +172,49 @@ impl Db {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(User { id, name: name.to_string() })
+    }
+
+    /// (0.9.8) When the account may change its name again (unix seconds); 0: now
+    pub fn name_from(&self, user_id: i64) -> i64 {
+        let last: Option<i64> = self.conn.query_row("SELECT MAX(at) FROM old_names WHERE user_id = ?1", params![user_id], |r| r.get(0)).unwrap_or(None);
+        last.map(|t| t + NAME_EVERY).filter(|t| *t > now()).unwrap_or(0)
+    }
+
+    /// (0.9.8) The account's name changed; the one before stays kept for it (the caller has checked valid_name and
+    /// safety::name_allowed). Err: the reason, for the player.
+    pub fn rename(&mut self, user_id: i64, name: &str) -> Result<User, String> {
+        let from = self.name_from(user_id);
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let had: String = tx.query_row("SELECT name FROM users WHERE id = ?1", params![user_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if had == name {
+            return Err("That's your name already.".into());
+        }
+        if from > 0 {
+            let day: String = tx.query_row("SELECT strftime('%Y-%m-%d %H:%M', ?1, 'unixepoch')", params![from], |r| r.get(0)).map_err(|e| e.to_string())?;
+            return Err(format!("A name can be changed once in 30 days. You can change yours again from {} UTC.", day));
+        }
+        let others: i64 = tx
+            .query_row("SELECT (SELECT COUNT(*) FROM users WHERE name = ?1 AND id != ?2) + (SELECT COUNT(*) FROM old_names WHERE name = ?1 AND user_id != ?2)", params![name, user_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if others > 0 {
+            return Err("That name is taken.".into());
+        }
+        tx.execute("INSERT INTO old_names (user_id, name, at) VALUES (?1, ?2, ?3)", params![user_id, had, now()]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE users SET name = ?1 WHERE id = ?2", params![name, user_id]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(User { id: user_id, name: name.to_string() })
+    }
+
+    /// (0.9.8) The other names the account had in the last FORMERLY seconds, the newest first
+    pub fn formerly(&self, user: &User) -> Vec<String> {
+        let mut st = self.conn.prepare("SELECT name FROM old_names WHERE user_id = ?1 AND at > ?2 ORDER BY at DESC").unwrap();
+        let mut out: Vec<String> = Vec::new();
+        for n in st.query_map(params![user.id, now() - FORMERLY], |r| r.get::<_, String>(0)).unwrap().filter_map(Result::ok) {
+            if !n.eq_ignore_ascii_case(&user.name) && !out.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
+                out.push(n);
+            }
+        }
+        out
     }
 
     /// The account by name: (user, its password hash, why it may not sign in: a ban, for the player; None: it may).

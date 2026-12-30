@@ -111,7 +111,9 @@ pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
 
 // --- the records ---
 
-const LINE_COLS: &str = "m.id, m.room_id, m.user_id, u.name, m.text, m.at";
+// (0.9.8: a line keeps the name its writer had when they said it: the first name given up after it, else the one now)
+const LINE_COLS: &str = "m.id, m.room_id, m.user_id,
+    COALESCE((SELECT o.name FROM old_names o WHERE o.user_id = m.user_id AND o.at > m.at ORDER BY o.at LIMIT 1), u.name), m.text, m.at";
 
 fn line_of(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let user: i64 = r.get(2)?;

@@ -362,8 +362,10 @@ impl Db {
         self.conn.query_row("SELECT admin FROM users WHERE id = ?1", params![user_id], |r| r.get::<_, i64>(0)).unwrap_or(0) != 0
     }
 
+    /// The account with this name, or (0.9.8) the one that had it before: its id and its name now
     pub fn user_id(&self, name: &str) -> Option<User> {
-        self.conn.query_row("SELECT id, name FROM users WHERE name = ?1", params![name], |r| Ok(User { id: r.get(0)?, name: r.get(1)? })).optional().ok().flatten()
+        let sql = "SELECT id, name FROM users WHERE id = COALESCE((SELECT id FROM users WHERE name = ?1), (SELECT user_id FROM old_names WHERE name = ?1))";
+        self.conn.query_row(sql, params![name], |r| Ok(User { id: r.get(0)?, name: r.get(1)? })).optional().ok().flatten()
     }
 
     pub fn touch(&self, user_id: i64) {
@@ -442,11 +444,12 @@ impl Db {
 
     /// A player's page: their rating, their record, the factions they play, when they joined and were last here.
     pub fn profile(&self, name: &str) -> Option<Value> {
+        let user = self.user_id(name)?;
         let (id, name, created, last_seen, mu, sigma, rated, admin, muted_until, banned, ban_until): (i64, String, i64, i64, f64, f64, i64, i64, i64, i64, i64) = self
             .conn
             .query_row(
-                "SELECT id, name, created, last_seen, mu, sigma, rated, admin, muted_until, banned, ban_until FROM users WHERE name = ?1",
-                params![name],
+                "SELECT id, name, created, last_seen, mu, sigma, rated, admin, muted_until, banned, ban_until FROM users WHERE id = ?1",
+                params![user.id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
             )
             .optional()
@@ -464,7 +467,7 @@ impl Db {
         }
         let rating = Rating { mu, sigma };
         Some(json!({
-            "id": id, "name": name, "created": created, "last_seen": last_seen, "rating": rating.shown(), "mu": mu.round(), "sigma": sigma.round(), "rated": rated,
+            "id": id, "name": name, "formerly": self.formerly(&user), "created": created, "last_seen": last_seen, "rating": rating.shown(), "mu": mu.round(), "sigma": sigma.round(), "rated": rated,
             "games": count(""), "wins": count("AND x.result = 'victory'"), "losses": count("AND x.result = 'defeat'"), "draws": count("AND x.result = 'draw'"),
             "rated_wins": count("AND g.rated = 1 AND x.result = 'victory'"), "factions": factions, "admin": admin != 0,
             "country": self.country(id).unwrap_or_default(), "muted": muted_until > now(), "muted_until": muted_until, "banned": banned != 0 || ban_until > now(),

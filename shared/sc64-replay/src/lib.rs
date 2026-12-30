@@ -214,10 +214,28 @@ pub fn build_of(scenario: &Value) -> String {
         .filter(|b| b.len() <= 24 && b.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')).unwrap_or("").to_string()
 }
 
+/// The mods the game brings itself and turns on by itself: M28AI, when an army plays it. Built in, so a replay's list leaves them out: nobody
+/// has to have one, or can turn it on (the launcher's window.M28 has the same uid).
+const BUILT_IN: [&str; 1] = ["7b0d2c54-1f7e-4c1b-9a35-m28reforged332"];
+
+fn mods_in(mods: &Value) -> Vec<Value> {
+    list(mods).into_iter().filter(|m| !m["uid"].as_str().is_some_and(|u| BUILT_IN.contains(&u))).collect()
+}
+
 /// The names of the replay's mods, 40 at most, each cut to 60 letters.
 pub fn mod_names(mods: &Value) -> Vec<String> {
-    list(mods).iter().filter_map(|m| m["name"].as_str()).map(|n| n.trim().chars().filter(|c| !c.is_control()).take(60).collect::<String>())
+    mods_in(mods).iter().filter_map(|m| m["name"].as_str()).map(|n| n.trim().chars().filter(|c| !c.is_control()).take(60).collect::<String>())
         .filter(|n| !n.is_empty()).take(40).collect()
+}
+
+fn mod_list(mods: &Value) -> Vec<Value> {
+    mods_in(mods).iter().map(|m| json!({ "uid": m["uid"], "name": m["name"], "version": m["version"], "ui_only": m["ui_only"] == true, "content": m["content"] })).collect()
+}
+
+/// (TODO 245) The replay's mods, from its header alone: [{ uid, name, version, ui_only, content }]; content: the hash of the
+/// mod's files, when the launcher that started the battle wrote it there.
+pub fn mods_of(data: &[u8]) -> Result<Vec<Value>, String> {
+    Ok(mod_list(&header(data)?.mods))
 }
 
 /// A short account of a replay for lists: { map (its folder), players: [{ name, faction, team, ai, human }], options,
@@ -228,7 +246,7 @@ pub fn summary(data: &[u8]) -> Result<Value, String> {
     Ok(json!({
         "map": map_folder(&h.map), "build": build_of(&h.scenario), "players": h.armies.iter().map(army_summary).collect::<Vec<_>>(),
         "options": h.scenario.get("Options").cloned().unwrap_or(Value::Null),
-        "mods": list(&h.mods).iter().map(|m| json!({ "uid": m["uid"], "name": m["name"], "version": m["version"], "ui_only": m["ui_only"] == true })).collect::<Vec<_>>(),
+        "mods": mod_list(&h.mods),
         "beats": st.beats, "minutes": (st.beats as f64 / 600.0 * 10.0).round() / 10.0,
     }))
 }
@@ -311,6 +329,13 @@ mod tests {
         }
         d.extend_from_slice(&[22, 9, 0, 1]); // (half of one)
         d
+    }
+
+    #[test]
+    fn a_built_in_mod_is_no_mod_of_the_list() {
+        let m = json!({ "1": { "uid": "a-mod", "name": "A mod" }, "2": { "uid": BUILT_IN[0], "name": "M28AI" }, "3": { "uid": "fnewm028-1", "name": "M28AI" } });
+        assert_eq!(mod_names(&m), ["A mod", "M28AI"]); // (a player's own copy stays: whoever watches needs it)
+        assert_eq!(mod_list(&m).iter().map(|x| x["uid"].as_str().unwrap()).collect::<Vec<_>>(), ["a-mod", "fnewm028-1"]);
     }
 
     #[test]
