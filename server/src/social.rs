@@ -286,6 +286,7 @@ async fn friends(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
             if let Some(c) = country {
                 v["country"] = json!(c);
             }
+            app.db.lock().unwrap().put_look(id, &mut v);
             v
         })
         .collect();

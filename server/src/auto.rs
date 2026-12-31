@@ -12,6 +12,7 @@
 // The options are the last part of a generated map's name, written by the generator itself (neroxis-generator --parse ...); one
 // of the list is drawn for each lobby, with a new random seed (Generate). Who is still making the map, or fetching a map or mod,
 // when the time to press Ready begins gets longer (until), and a map that can't be made is replaced (another_map).
+// (0.9.9, TODO 307) Its players can vote for another map: more than half of those in starts, and MAP_REST after the last one was drawn.
 // A server before 0.9.8 drops its whole list over such an entry: give it a list without one.
 use crate::db::User;
 use crate::lobby::{Lobbies, Lobby, NewLobby, MODE_LAUNCHER};
@@ -34,6 +35,8 @@ pub const GET_MOST: Duration = Duration::from_secs(300);
 pub const MAKE_UNSAID: Duration = Duration::from_secs(180);
 /// So many maps in a row that nobody in a lobby could make, then no more: the fault is their PCs'
 const OTHER_MAPS: u32 = 3;
+/// (0.9.9) The players' votes bring another map only so long after the last one: every one of their PCs makes each map
+pub const MAP_REST: Duration = Duration::from_secs(20);
 /// The one map generator the launchers have (launcher/content/mapgen-1.23.0.json)
 const GENERATOR: &str = "1.23.0";
 /// Its biomes whose every texture the original game has (mapgen.rs SAFE_BIOMES), by their number in a name: Desert, Frithen, Mars,
@@ -145,6 +148,8 @@ pub struct Auto {
     pub go: Option<Instant>,
     /// Who votes to begin with the players there are, and who votes whom out
     pub start: HashSet<i64>,
+    /// (0.9.9) Who votes for another generated map
+    pub map: HashSet<i64>,
     pub out: HashMap<i64, HashSet<i64>>,
     /// (0.9.8) Its map is made from its name: how the next is drawn, since when this one is the lobby's, how many before it nobody
     /// could make, and whether someone failed with this one (the next players, once the lobby is empty, get another)
@@ -211,10 +216,11 @@ fn ready_by(l: &Lobby, since: Instant) -> Instant {
     })
 }
 
-/// (0.9.8) Another map in place of one that can't be made: everyone's launcher makes it as it did the first
-fn another_map(l: &mut Lobby, now: Instant) {
+/// (0.9.8) Another map in place of one that can't be made, or (0.9.9, `voted`) that its players don't want: everyone's launcher makes it
+/// as it did the first
+fn another_map(l: &mut Lobby, now: Instant, voted: bool) {
     let Some(name) = l.auto.as_ref().and_then(|a| a.generate.as_ref()).map(Generate::name) else { return };
-    println!("sc64-server: lobby {}: its map couldn't be made, another one: {}", l.id, name);
+    println!("sc64-server: lobby {}: {}, another one: {}", l.id, if voted { "its players voted for another map" } else { "its map couldn't be made" }, name);
     l.map = name.clone();
     if let Some(s) = &mut l.setup {
         s.map = name;
@@ -225,7 +231,9 @@ fn another_map(l: &mut Lobby, now: Instant) {
     }
     let a = l.auto.as_mut().unwrap();
     (a.map_at, a.doubted, a.since, a.until, a.go) = (Some(now), false, None, None, None);
-    l.push_text("newmap", None, None);
+    a.map.clear();
+    // ("mapvote": the launchers before 0.23.22 pass over it, where "newmap" would tell them the map couldn't be made)
+    l.push_text(if voted { "mapvote" } else { "newmap" }, None, None);
 }
 
 fn seated(l: &Lobby) -> Vec<i64> {
@@ -235,6 +243,11 @@ fn seated(l: &Lobby) -> Vec<i64> {
 /// How many votes begin a game with fewer players: more than half of those in starts, two at least.
 fn need_start(l: &Lobby) -> usize {
     (seated(l).len() / 2 + 1).max(2)
+}
+
+/// (0.9.9) How many votes bring another map: more than half of those in starts (one alone there decides).
+fn need_map(l: &Lobby) -> usize {
+    seated(l).len() / 2 + 1
 }
 
 /// How many vote one out: more than half of the others, two at least.
@@ -251,13 +264,19 @@ pub fn json(l: &Lobby) -> Value {
     let Some(a) = &l.auto else { return Value::Null };
     let now = Instant::now();
     let left = |t: Option<Instant>, d: Duration| t.map(|t| (t + d).saturating_duration_since(now).as_secs());
-    json!({
+    let mut v = json!({
         "key": a.key, "ready_in": if a.go.is_some() { None } else { left(a.until, Duration::ZERO) }, "go_in": a.go.map(|t| t.saturating_duration_since(now).as_secs()),
         "start": a.start, "need_start": need_start(l), "out": a.out.iter().map(|(k, v)| json!({ "user": k, "votes": v })).collect::<Vec<_>>(), "need_out": need_out(l),
-    })
+    });
+    // (0.9.9: only where the map is made from its name)
+    if a.generate.is_some() {
+        v["map"] = json!(a.map);
+        v["need_map"] = json!(need_map(l));
+    }
+    v
 }
 
-/// A member's vote: { "start": true | false } or { "out": user, "on": true | false }. Ok: who is voted out by it, if anyone.
+/// A member's vote: { "start": true | false }, (0.9.9) { "map": true | false } for another generated map (beat draws it) or { "out": user, "on": true | false }. Ok: who is voted out by it, if anyone.
 pub fn vote(l: &mut Lobby, user: i64, op: &Value) -> Result<Option<i64>, String> {
     if l.auto.is_none() {
         return Err("This lobby has a host: they decide.".into());
@@ -270,6 +289,20 @@ pub fn vote(l: &mut Lobby, user: i64, op: &Value) -> Result<Option<i64>, String>
         }
         let a = l.auto.as_mut().unwrap();
         let changed = if on { a.start.insert(user) } else { a.start.remove(&user) };
+        if changed {
+            l.push_text("vote", who, None);
+        }
+        return Ok(None);
+    }
+    if let Some(on) = op.get("map").and_then(Value::as_bool) {
+        if l.auto.as_ref().map_or(true, |a| a.generate.is_none()) {
+            return Err("This lobby's map stays the same.".into());
+        }
+        if on && !in_start {
+            return Err("Take a start first.".into());
+        }
+        let a = l.auto.as_mut().unwrap();
+        let changed = if on { a.map.insert(user) } else { a.map.remove(&user) };
         if changed {
             l.push_text("vote", who, None);
         }
@@ -297,6 +330,7 @@ pub fn vote(l: &mut Lobby, user: i64, op: &Value) -> Result<Option<i64>, String>
 pub fn left(l: &mut Lobby, user: i64) {
     if let Some(a) = &mut l.auto {
         a.start.remove(&user);
+        a.map.remove(&user);
         a.out.remove(&user);
         a.out.retain(|_, v| {
             v.remove(&user);
@@ -334,7 +368,15 @@ pub fn beat(ls: &mut Lobbies, plans: &[Plan], now: Instant) {
             }
             if if l.members.is_empty() { a.doubted } else { a.others < OTHER_MAPS && l.members.iter().all(failed) } {
                 a.others += 1;
-                another_map(l, now);
+                another_map(l, now, false);
+            }
+        }
+        // (0.9.9) its players want another one; not once everyone is Ready and the seconds to the start run
+        let (sit, need) = (seated(l), need_map(l));
+        if let Some(a) = l.auto.as_mut().filter(|a| a.generate.is_some() && a.go.is_none()) {
+            a.map.retain(|u| sit.contains(u));
+            if !sit.is_empty() && a.map.len() >= need && a.map_at.map_or(true, |t| now >= t + MAP_REST) {
+                another_map(l, now, true);
             }
         }
         let need = need_start(l);
@@ -877,6 +919,69 @@ mod tests {
         ls.leave(id, 3);
         beat(&mut ls, &p, at(now, 11));
         assert_eq!(map(&ls, id), same, "nothing was wrong with this one");
+    }
+
+    #[test]
+    fn a_vote_brings_another_map() {
+        let (mut ls, p, id, now) = made_map();
+        let vote = |ls: &mut Lobbies, u: i64, on: bool| ls.vote(id, u, &json!({ "map": on }));
+        let first = map(&ls, id);
+        for i in 1..=5 {
+            ls.join(id, u(i), MODE_LAUNCHER, "ui-110", 1).unwrap();
+        }
+        ready(&mut ls, id, &[1, 2, 3]);
+        // more than half of five: three
+        vote(&mut ls, 1, true).unwrap();
+        vote(&mut ls, 2, true).unwrap();
+        vote(&mut ls, 2, true).unwrap();
+        let j = json(&ls.map[&id]);
+        assert_eq!((j["map"].as_array().unwrap().len(), j["need_map"].as_u64()), (2, Some(3)));
+        beat(&mut ls, &p, at(now, 30));
+        assert_eq!(map(&ls, id), first, "two of five");
+        vote(&mut ls, 3, true).unwrap();
+        vote(&mut ls, 1, false).unwrap();
+        beat(&mut ls, &p, at(now, 31));
+        assert_eq!(map(&ls, id), first, "one took it back");
+        vote(&mut ls, 1, true).unwrap();
+        beat(&mut ls, &p, at(now, 32));
+        let second = map(&ls, id);
+        assert_ne!(second, first);
+        let l = &ls.map[&id];
+        assert_eq!(l.events.last().unwrap().kind, "mapvote");
+        assert!(l.members.iter().all(|m| !m.ready) && l.auto.as_ref().unwrap().map.is_empty(), "nobody is Ready for a map they haven't seen, and the votes are used up");
+        // not one after the other: the next only after a rest, by itself
+        for i in 1..=3 {
+            vote(&mut ls, i, true).unwrap();
+        }
+        beat(&mut ls, &p, at(now, 40));
+        assert_eq!(map(&ls, id), second);
+        beat(&mut ls, &p, at(now, 53));
+        let third = map(&ls, id);
+        assert_ne!(third, second);
+        // one who leaves takes the vote along, and the others may then be enough or not
+        vote(&mut ls, 1, true).unwrap();
+        vote(&mut ls, 2, true).unwrap();
+        ls.leave(id, 1);
+        beat(&mut ls, &p, at(now, 90));
+        assert_eq!(map(&ls, id), third, "one of four");
+        // everyone Ready: the start's seconds run, and no vote takes the map away under them
+        ls.join(id, u(1), MODE_LAUNCHER, "ui-110", 1).unwrap();
+        ls.join(id, u(6), MODE_LAUNCHER, "ui-110", 1).unwrap();
+        ready(&mut ls, id, &[1, 2, 3, 4, 5, 6]);
+        beat(&mut ls, &p, at(now, 91));
+        beat(&mut ls, &p, at(now, 92));
+        for i in 3..=6 {
+            vote(&mut ls, i, true).unwrap();
+        }
+        beat(&mut ls, &p, at(now, 93));
+        assert_eq!(map(&ls, id), third);
+        beat(&mut ls, &p, at(now, 101));
+        assert!(ls.map[&id].starting);
+        // a map of the game's own: no such vote, and the lobby says nothing of one
+        let (mut ls, _, id, _) = made();
+        ls.join(id, u(1), MODE_LAUNCHER, "ui-110", 1).unwrap();
+        assert!(ls.vote(id, 1, &json!({ "map": true })).is_err());
+        assert!(json(&ls.map[&id])["map"].is_null());
     }
 
     // The lists to be used, as files: SC64_AUTO_LIST=<file>;<file> cargo test --release the_lists -- --ignored --nocapture

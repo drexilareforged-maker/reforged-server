@@ -20,7 +20,7 @@
 //   POST /api/v1/lobbies/{id}/launch  {rev}             (the host) every member's launcher starts its game
 //   POST /api/v1/lobbies/{id}/cancel  {why}             a member's game can't start the battle: back to the lobby
 //   POST /api/v1/lobbies/{id}/kick    {user, reason?}   (the host; U1: the reason told to the one sent away)
-//   POST /api/v1/lobbies/{id}/vote    {start: bool} or {out: user, on: bool}   (0.9.3) in a lobby that starts by itself (auto.rs)
+//   POST /api/v1/lobbies/{id}/vote    {start: bool}, {map: bool} (0.9.9) or {out: user, on: bool}   (0.9.3) in a lobby that starts by itself (auto.rs)
 //   A saved online game resumed (task F): POST /api/v1/lobbies with {mode: 2, resume: {name, sha256, bytes, map, seats,
 //   ...}}; then
 //   POST /api/v1/lobbies/{id}/save    the save's bytes  (the host) its SHA-256 must be the resume's
@@ -29,7 +29,7 @@
 //   GET  /api/v1/replays?limit=N                         the vault's newest replays
 //        (0.8.1) &scope=online&offset=N&since=T&until=T   the online games' replays: the caller's own and the public ones
 //   GET  /api/v1/replays/{id}/about                      (0.9.4) what its file says: options, mods, armies
-//   GET/PUT /api/v1/me/settings {share_replays, country}  (0.8.1) the account's choice to share its online games' replays;
+//   GET/PUT /api/v1/me/settings {share_replays, country, avatar, emblem}  (0.8.1) the account's choice to share its online games' replays;
 //                                                        (0.9.4) the flag it shows: two letters, "" none, null not said yet
 //        and live watching with every signed-in player (on by default)
 //   POST /api/v1/replays?title=..&map=..&players=..      a replay file as the body (an FA replay, 32 MB at most);
@@ -37,6 +37,7 @@
 //   GET  /api/v1/replays/{id}/file
 //   GET  /api/v1/updates                                 the newest launcher and game build (<data>/files/manifest.json)
 //   (0.8.0) /api/v1/survival/*: the Reforged Survival mode's weekly seed, results and boards (src/survival.rs)
+//   /api/v1/campaign/*: the boards for campaign missions by time (src/campaign.rs)
 //   GET  /files/{name}                                   a file the manifest names (<data>/files/<name>); (0.7.3) each
 //        download counted per file per day, nothing else (downloads.rs)
 // (0.7.3) /api/v1/status, /api/v1/updates, /api/v1/reports (problems.rs) and /files/* are also reached through
@@ -111,7 +112,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/me/settings", get(my_settings).put(set_my_settings).post(set_my_settings))
         .route("/api/v1/updates", get(updates))
         .route("/files/{name}", get(file));
-    crate::survival::routes(crate::community::routes(crate::downloads::routes(crate::problems::routes(crate::chat::routes(crate::social::routes(crate::more::routes(r)))))))
+    crate::campaign::routes(crate::survival::routes(crate::community::routes(crate::downloads::routes(crate::problems::routes(crate::chat::routes(crate::social::routes(crate::more::routes(r))))))))
         .layer(DefaultBodyLimit::max(MAX_REPLAY + 4096))
         .with_state(app)
 }
@@ -381,7 +382,7 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
         (db.is_admin(user.id), db.muted_until(user.id), db.rating(user.id), db.name_from(user.id))
     };
     Ok(Json(json!({ "user": user, "lobby": lobby, "admin": admin, "muted_until": muted, "rating": rating.0.shown(), "rated": rating.1, "name_from": name_from,
-                    "notice": crate::more::notice_json(&app) })))
+                    "avatar": app.db.lock().unwrap().look(user.id).0, "notice": crate::more::notice_json(&app) })))
 }
 
 async fn list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
@@ -389,7 +390,9 @@ async fn list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<H
     // (0.9.3: the lobbies that start by themselves only for a launcher that asks for them, `auto=1`: one before 0.23.13 doesn't know them)
     let auto = q.get("auto").map_or(false, |v| v == "1");
     let mut seated = app.lobbies.lock().unwrap().list_seated();
-    seated.retain(|(v, _)| auto || v["auto"] != true);
+    // (0.9.9: and the campaign missions' lobbies likewise, `campaign=1`; mission.rs)
+    let campaign = q.get("campaign").map_or(false, |v| v == "1");
+    seated.retain(|(v, _)| (auto || v["auto"] != true) && (campaign || v["campaign"] != true));
     let (mut list, seats): (Vec<Value>, Vec<Vec<i64>>) = seated.into_iter().unzip();
     crate::more::rate_list(&app, &mut list);
     // (0.7.1) the average rating of the players in its starts, for the list's cards and its sort
@@ -401,7 +404,8 @@ async fn list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<H
         x["friend"] = json!(f);
     }
     list.sort_by_key(|x| x["friend"] != true);
-    Ok(Json(json!({ "lobbies": list })))
+    // ("campaign": this server has such lobbies; an older one doesn't say it, and a launcher then offers none)
+    Ok(Json(json!({ "lobbies": list, "campaign": true })))
 }
 
 // (0.7.1) One open lobby as the launcher's games list shows it before joining (lobby.rs Lobby::view): each player's rating
@@ -421,6 +425,7 @@ async fn lobby_view(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
                     if let Some(c) = db.country(u).filter(|c| !c.is_empty()) {
                         x["country"] = json!(c);
                     }
+                    db.put_look(u, x);
                 }
                 let f = x["name"].as_str().map_or(false, |n| friends.contains(&n.to_ascii_lowercase()));
                 x["friend"] = json!(f);
@@ -456,6 +461,11 @@ struct Create {
     faction: u32,
     #[serde(default)]
     resume: Option<Value>,
+    /// (0.9.9, TODO 265) a campaign mission's lobby (mission.rs), and the launcher's version, as in Join
+    #[serde(default)]
+    campaign: bool,
+    #[serde(default)]
+    launcher: String,
 }
 
 fn eight() -> u32 {
@@ -496,7 +506,8 @@ async fn create(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<C
     let new = NewLobby { name, map, locked: b.locked, max_players: b.max_players, version: clean(&b.version, 80), mode: b.mode, setup: b.setup, faction: b.faction,
                          resume: b.resume };
     let mut l = app.lobbies.lock().unwrap();
-    let (id, ticket) = l.create(user.clone(), new);
+    let (id, ticket) = if b.campaign && new.resume.is_none() { l.create_mission(user.clone(), new).map_err(bad)? } else { l.create(user.clone(), new) };
+    said_launcher(&mut l, id, user.id, &b.launcher);
     let lobby = l.map.get(&id).unwrap();
     println!("sc64-server: {} hosts lobby {} ({}{}{})", user.name, id, if lobby.locked { "locked, code " } else { "open" }, if lobby.locked { lobby.code.as_str() } else { "" },
              if lobby.mode == crate::lobby::MODE_LAUNCHER { ", the launcher's lobby" } else { "" });
@@ -516,6 +527,16 @@ struct Join {
     version: String,
     #[serde(default = "uef")]
     faction: u32,
+    /// (0.9.9) the launcher's version: a campaign mission's lobby takes only one that knows it
+    #[serde(default)]
+    launcher: String,
+}
+
+// (0.9.9) A launcher that names its version when it comes in is known at once, not only with its first "stats"
+fn said_launcher(l: &mut crate::lobby::Lobbies, id: u64, user: i64, launcher: &str) {
+    if let Some(m) = l.map.get_mut(&id).and_then(|l| l.members.iter_mut().find(|m| m.user.id == user)).filter(|_| !launcher.is_empty()) {
+        m.launcher = crate::launchlog::word(launcher);
+    }
 }
 
 async fn join(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Join>) -> Res {
@@ -523,7 +544,11 @@ async fn join(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<Joi
     let mut l = app.lobbies.lock().unwrap();
     let id = l.find(b.id, b.code.as_deref()).map_err(bad)?;
     let client = if b.client == crate::lobby::MODE_LAUNCHER { crate::lobby::MODE_LAUNCHER } else { crate::lobby::MODE_GAME };
+    if l.map.get(&id).map_or(false, |l| l.campaign()) && !crate::mission::knows(&b.launcher) {
+        return Err(bad(crate::mission::OLD_LAUNCHER));
+    }
     let ticket = l.join(id, user.clone(), client, &clean(&b.version, 80), b.faction).map_err(bad)?;
+    said_launcher(&mut l, id, user.id, &b.launcher);
     let mut detail = l.map.get(&id).unwrap().detail();
     drop(l);
     crate::more::rate_lobby(&app, &mut detail);
@@ -544,12 +569,15 @@ struct Rejoin {
     /// (0.9.0) the sealed relay format's version, from a launcher that speaks it
     #[serde(default)]
     relay_proto: u64,
+    /// (0.9.9) the launcher's version: a battle with cheats needs one that knows them
+    #[serde(default)]
+    launcher: String,
 }
 
 async fn rejoin(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>, Json(b): Json<Rejoin>) -> Res {
     let user = auth(&app, &headers)?;
     let mut l = app.lobbies.lock().unwrap();
-    let (ticket, game) = l.rejoin(id, user.clone(), &clean(&b.version, 80), b.relay_proto).map_err(bad)?;
+    let (ticket, game) = l.rejoin(id, user.clone(), &clean(&b.version, 80), b.relay_proto, &crate::launchlog::word(&b.launcher)).map_err(bad)?;
     let mut detail = l.map.get(&id).unwrap().detail();
     drop(l);
     crate::more::rate_lobby(&app, &mut detail);
@@ -803,13 +831,20 @@ async fn my_settings(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
     let db = app.db.lock().unwrap();
-    Ok(Json(json!({ "share_replays": db.share_replays(user.id), "country": db.country(user.id) })))
+    Ok(Json(settings_json(&db, user.id)))
+}
+
+/// (`emblems`: those the account has, for the page the player chooses one on; an older server names neither)
+fn settings_json(db: &crate::db::Db, id: i64) -> Value {
+    json!({ "share_replays": db.share_replays(id), "country": db.country(id), "avatar": db.look(id).0, "emblem": db.emblem_choice(id), "emblems": db.emblems(id) })
 }
 
 #[derive(Deserialize)]
 struct MySettings {
     share_replays: Option<bool>,
     country: Option<String>,
+    avatar: Option<String>,
+    emblem: Option<String>,
 }
 
 async fn set_my_settings(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<MySettings>) -> Res {
@@ -817,8 +852,8 @@ async fn set_my_settings(State(app): State<Arc<App>>, headers: HeaderMap, Json(b
     if too_many(&app, &format!("settings-set:{}", user.id), 20) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many tries: wait a few minutes.".into()));
     }
-    // (0.9.4: either or both; what is not named stays)
-    if b.share_replays.is_none() && b.country.is_none() {
+    // (0.9.4: one or more; what is not named stays)
+    if b.share_replays.is_none() && b.country.is_none() && b.avatar.is_none() && b.emblem.is_none() {
         return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "No setting named.".into()));
     }
     let db = app.db.lock().unwrap();
@@ -827,10 +862,20 @@ async fn set_my_settings(State(app): State<Arc<App>>, headers: HeaderMap, Json(b
             return Err(bad("A country is two letters, or none."));
         }
     }
+    if let Some(a) = &b.avatar {
+        if !db.set_avatar(user.id, a) {
+            return Err(bad("There is no such avatar."));
+        }
+    }
+    if let Some(e) = &b.emblem {
+        if !db.set_emblem(user.id, e) {
+            return Err(bad("You don't have that emblem."));
+        }
+    }
     if let Some(on) = b.share_replays {
         db.set_share_replays(user.id, on);
     }
-    Ok(Json(json!({ "share_replays": db.share_replays(user.id), "country": db.country(user.id) })))
+    Ok(Json(settings_json(&db, user.id)))
 }
 
 async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Res {
@@ -883,12 +928,17 @@ async fn upload_replay(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
     }
     if new {
         // (its length, for the vault's search; the online game it was, for the match history)
-        let beats = sc64_replay::header(&body).map(|h| sc64_replay::stream(&body, h.stream_offset).beats as i64).unwrap_or(0);
+        let head = sc64_replay::header(&body);
+        let beats = head.as_ref().map(|h| sc64_replay::stream(&body, h.stream_offset).beats as i64).unwrap_or(0);
+        let cheated = head.map_or(false, |h| crate::live::with_cheats(&h));  // (0.9.9, TODO 300)
         let db = app.db.lock().unwrap();
         db.set_replay_beats(id, beats);
         db.set_replay_about(id, &crate::more::about_text(&body));  // (0.9.2) its mods and its build
         if let Some(g) = &game {
             db.link_replay(g, id);
+            if cheated && db.game_had_cheats(g) {
+                println!("sc64-server: game {}: its replay {} says cheats were on, its lobby did not", g, id);
+            }
         }
     }
     if new {

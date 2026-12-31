@@ -159,7 +159,7 @@ pub fn public_sql(now_param: &str) -> String {
     )
 }
 
-fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     let mut st = match conn.prepare(&format!("PRAGMA table_info({})", table)) {
         Ok(s) => s,
         Err(_) => return false,
@@ -224,6 +224,8 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
     // rating was as the game began (NULL for games before 0.9.2: the rated ones have `before`)
     add("replays", "about", "TEXT NOT NULL DEFAULT ''")?;
     add("game_armies", "at_start", "INTEGER")?;
+    // (0.9.9, TODO 300) an online game with cheats on: never rated (games.rs); the games before had none
+    add("games", "cheats", "INTEGER NOT NULL DEFAULT 0")?;
     // lookups by content hash, by mod uid and by folder
     conn.execute_batch("CREATE INDEX IF NOT EXISTS maps_content ON maps (content); CREATE INDEX IF NOT EXISTS maps_uid ON maps (uid); CREATE INDEX IF NOT EXISTS maps_folder ON maps (folder);")
         .map_err(|e| format!("cannot index the vault: {}", e))?;
@@ -307,16 +309,17 @@ pub struct GameRow {
     pub mods: i64,
     pub resumed: bool,
     pub replay_id: Option<i64>,
+    pub cheats: bool,
 }
 
 fn game_row(r: &rusqlite::Row) -> rusqlite::Result<GameRow> {
     Ok(GameRow {
         id: r.get(0)?, game: r.get(1)?, name: r.get(2)?, map: r.get(3)?, started: r.get(4)?, ended: r.get(5)?, status: r.get(6)?,
-        rated: r.get::<_, i64>(7)? != 0, why: r.get(8)?, beats: r.get(9)?, mods: r.get(10)?, resumed: r.get::<_, i64>(11)? != 0, replay_id: r.get(12)?,
+        rated: r.get::<_, i64>(7)? != 0, why: r.get(8)?, beats: r.get(9)?, mods: r.get(10)?, resumed: r.get::<_, i64>(11)? != 0, replay_id: r.get(12)?, cheats: r.get::<_, i64>(13)? != 0,
     })
 }
 
-const GAME_COLS: &str = "id, game, name, map, started, ended, status, rated, why, beats, mods, resumed, replay_id";
+const GAME_COLS: &str = "id, game, name, map, started, ended, status, rated, why, beats, mods, resumed, replay_id, cheats";
 
 /// (the time of a game's start or end, as the launcher shows it: seconds since 1970)
 fn armies_json(armies: &[(Army, String, Option<i64>, Option<i64>)]) -> Value {
@@ -434,8 +437,10 @@ impl Db {
             .unwrap();
         st.query_map(params![like, limit], |r| {
             let rating = Rating { mu: r.get(2)?, sigma: r.get(3)? };
-            Ok(json!({ "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "rating": rating.shown(), "rated": r.get::<_, i64>(4)?,
-                       "games": r.get::<_, i64>(5)?, "wins": r.get::<_, i64>(6)?, "last_seen": r.get::<_, i64>(7)?, "country": r.get::<_, String>(8)? }))
+            let mut v = json!({ "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "rating": rating.shown(), "rated": r.get::<_, i64>(4)?,
+                       "games": r.get::<_, i64>(5)?, "wins": r.get::<_, i64>(6)?, "last_seen": r.get::<_, i64>(7)?, "country": r.get::<_, String>(8)? });
+            self.put_look(r.get(0)?, &mut v);
+            Ok(v)
         })
         .unwrap()
         .filter_map(Result::ok)
@@ -466,22 +471,24 @@ impl Db {
             factions[f.to_string()] = json!(n);
         }
         let rating = Rating { mu, sigma };
-        Some(json!({
-            "id": id, "name": name, "formerly": self.formerly(&user), "created": created, "last_seen": last_seen, "rating": rating.shown(), "mu": mu.round(), "sigma": sigma.round(), "rated": rated,
+        let mut page = json!({
+            "id": id, "name": name, "emblems": self.emblems(id), "formerly": self.formerly(&user), "created": created, "last_seen": last_seen, "rating": rating.shown(), "mu": mu.round(), "sigma": sigma.round(), "rated": rated,
             "games": count(""), "wins": count("AND x.result = 'victory'"), "losses": count("AND x.result = 'defeat'"), "draws": count("AND x.result = 'draw'"),
             "rated_wins": count("AND g.rated = 1 AND x.result = 'victory'"), "factions": factions, "admin": admin != 0,
             "country": self.country(id).unwrap_or_default(), "muted": muted_until > now(), "muted_until": muted_until, "banned": banned != 0 || ban_until > now(),
-        }))
+        });
+        self.put_look(id, &mut page);
+        Some(page)
     }
 
     // --- online games: the match history ---
 
     /// An online game as it began (the host's game said so): its armies as the lobby set them. The same game again
     /// (a second "launched") changes nothing.
-    pub fn game_start(&self, game: &str, name: &str, map: &str, armies: &[Army], mods: i64, resumed: bool) -> Option<i64> {
+    pub fn game_start(&self, game: &str, name: &str, map: &str, armies: &[Army], mods: i64, resumed: bool, cheats: bool) -> Option<i64> {
         let n = self
             .conn
-            .execute("INSERT OR IGNORE INTO games (game, name, map, started, mods, resumed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![game, name, map, now(), mods, resumed as i64])
+            .execute("INSERT OR IGNORE INTO games (game, name, map, started, mods, resumed, cheats) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![game, name, map, now(), mods, resumed as i64, cheats as i64])
             .unwrap_or(0);
         if n == 0 {
             return None;
@@ -554,14 +561,27 @@ impl Db {
         }
     }
 
+    /// (0.9.9, TODO 300) A game's own recording says that cheats were on: it is not rated when it is settled. True: that
+    /// was news (its lobby had said nothing of them).
+    pub fn game_had_cheats(&self, game: &str) -> bool {
+        self.conn.execute("UPDATE games SET cheats = 1 WHERE game = ?1 AND cheats = 0", params![game]).map_or(false, |n| n > 0)
+    }
+
     pub fn link_replay(&self, game: &str, replay_id: i64) {
         let _ = self.conn.execute("UPDATE games SET replay_id = ?1 WHERE game = ?2", params![replay_id, game]);
     }
 
     fn game_json(&self, g: &GameRow) -> Value {
+        let list = self.game_armies(g.id);
+        let mut armies = armies_json(&list);
+        for (v, (a, ..)) in armies.as_array_mut().into_iter().flatten().zip(&list) {
+            if let Some(u) = a.user_id {
+                self.put_look(u, v);
+            }
+        }
         json!({ "id": g.id, "name": g.name, "map": g.map, "started": g.started, "ended": g.ended, "status": g.status, "rated": g.rated, "why": g.why,
-                "minutes": (g.beats as f64 / 60.0).round() / 10.0, "mods": g.mods, "resumed": g.resumed, "replay": g.replay_id,
-                "armies": armies_json(&self.game_armies(g.id)) })
+                "minutes": (g.beats as f64 / 60.0).round() / 10.0, "mods": g.mods, "resumed": g.resumed, "cheats": g.cheats, "replay": g.replay_id,
+                "armies": armies })
     }
 
     /// (0.7.3) The online games a player may see (requested: "You should only be able to see the games
@@ -702,12 +722,14 @@ impl Db {
         // (0.9.4: and each seat's faction, how it ended for them and the flag they show, for the replay cards)
         let mut st = self
             .conn
-            .prepare("SELECT x.name, x.ai, x.team, COALESCE(x.before, x.at_start), x.faction, x.result, COALESCE(u.country, '') FROM game_armies x LEFT JOIN users u ON u.id = x.user_id WHERE x.game_id = ?1 ORDER BY x.army")
+            .prepare("SELECT x.name, x.ai, x.team, COALESCE(x.before, x.at_start), x.faction, x.result, COALESCE(u.country, ''), COALESCE(u.id, 0) FROM game_armies x LEFT JOIN users u ON u.id = x.user_id WHERE x.game_id = ?1 ORDER BY x.army")
             .unwrap();
         let seats: Vec<Value> = st
             .query_map(params![game_id], |r| {
-                Ok(json!({ "name": r.get::<_, String>(0)?, "ai": r.get::<_, String>(1)?, "team": r.get::<_, i64>(2)?, "rating": r.get::<_, Option<i64>>(3)?,
-                           "faction": r.get::<_, i64>(4)?, "result": r.get::<_, String>(5)?, "country": r.get::<_, String>(6)? }))
+                let mut v = json!({ "name": r.get::<_, String>(0)?, "ai": r.get::<_, String>(1)?, "team": r.get::<_, i64>(2)?, "rating": r.get::<_, Option<i64>>(3)?,
+                           "faction": r.get::<_, i64>(4)?, "result": r.get::<_, String>(5)?, "country": r.get::<_, String>(6)? });
+                self.put_look(r.get(7)?, &mut v);
+                Ok(v)
             })
             .unwrap()
             .filter_map(Result::ok)

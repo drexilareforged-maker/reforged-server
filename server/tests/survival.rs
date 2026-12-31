@@ -538,3 +538,194 @@ fn a_replay_of_another_seed_or_a_death_that_does_not_fit_is_rejected_and_a_build
     let names: Vec<&str> = board["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["Carol"], "{}", board);
 }
+
+// --- the wave tables (game build ui-110): a week is on the old waves or on the new ones, for ever ---
+
+/// The keys of an answer
+fn keys(v: &Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+fn get(s: &Server, token: &str, path: &str) -> (u16, Value) {
+    call("GET", &format!("{}/api/v1/survival/{}", s.base, path), Some(token), None)
+}
+
+/// This week on table 2, as it is from the Monday on that the setting names
+fn on_table_2(s: &Server, week: i64) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();
+    conn.execute("INSERT OR REPLACE INTO rsurv_settings (key, value) VALUES ('rsurv_table2_from', ?1)", [week]).unwrap();
+    conn.execute("UPDATE rsurv_weeks SET tbl = 2 WHERE week = ?1", [week]).unwrap();
+    conn
+}
+
+/// A run on table 2 as the new launcher sends it; `option`: what the replay's game was set to
+fn run2(s: &Server, token: &str, seed: i64, rounds: i64, seconds: i64, score: i64, nonce: u32, said: &str, option: Option<&'static str>) -> (u16, Value) {
+    let body = replay(&R { map: "reforged_survival_crater.v0002", on: "on", mode: "ranked", seed, cheats: false, beats: seconds as u32 * 10 + 20, nonce, extra: option.map(|o| ("ReforgedRSurvivalTable", o)) });
+    send(s, token, &format!("mode=ranked&seed={}&rounds={}&seconds={}&score={}&build=ui-110{}", seed, rounds, seconds, score, said), &body)
+}
+
+#[test]
+fn while_no_week_is_set_everything_answers_as_before_the_tables() {
+    let s = start("table-unset");
+    let t = users(&s, &["Alice"]);
+    let (_, seed) = week_seed(&s, &t[0]);
+    assert_eq!(run(&s, &t[0], seed, 3, 800, 900, 1).0, 200);
+    // the old launcher's questions and the new one's: the same answers, with the fields they had
+    for ask in ["", "?tables=2"] {
+        assert_eq!(keys(&get(&s, &t[0], &format!("seed{}", ask)).1), ["ends", "now", "previous_open", "seed", "starts", "week"]);
+        assert_eq!(keys(&get(&s, &t[0], &format!("board{}", ask)).1), ["entries", "mine", "scope", "seed", "total", "week"]);
+    }
+    let all = get(&s, &t[0], "board?scope=all").1;
+    assert_eq!(keys(&all), ["entries", "mine", "scope", "seed", "total", "week"]);
+    assert!(all["week"].is_null() && all["seed"].is_null() && all["total"] == json!(1), "{}", all);
+    assert_eq!(keys(&get(&s, &t[0], "me").1), ["best_all", "best_week", "name", "recent", "week"]);
+    // the new launcher's result says its table; one on the new waves is not this week's
+    assert_eq!(run2(&s, &t[0], seed, 3, 800, 900, 2, "&table=1", Some("1")).0, 200);
+    assert_eq!(run2(&s, &t[0], seed, 3, 800, 900, 3, "&table=1", None).0, 200);
+    for (n, said, option) in [(4, "&table=2", Some("2")), (5, "&table=1", Some("2")), (6, "", Some("2")), (7, "&table=2", None)] {
+        let (st, e) = run2(&s, &t[0], seed, 3, 800, 900, n, said, option);
+        assert!(st == 400 && e["error"] == json!(sc64_server::survival::OTHER_WAVES), "{} {:?}: {} {}", said, option, st, e);
+    }
+}
+
+#[test]
+fn a_week_to_come_is_told_and_changes_nothing_yet() {
+    let s = start("table-next");
+    let t = users(&s, &["Alice"]);
+    let (week, seed) = week_seed(&s, &t[0]);
+    let conn = rusqlite::Connection::open(s.data.join("sc64.db")).unwrap();
+    let now = get(&s, &t[0], "seed").1["now"].as_i64().unwrap();
+    assert!(sc64_server::survival::set_table2_from(&conn, Some(week), now).is_err());
+    sc64_server::survival::set_table2_from(&conn, Some(week + 1), now).unwrap();
+    let (st, v) = get(&s, &t[0], "seed");
+    assert_eq!((st, v["seed"].as_i64(), v["table"].as_i64(), v["table_from"].as_i64(), v["min_build"].is_null()), (200, Some(seed), Some(1), Some(week + 1), true), "{}", v);
+    // an old launcher goes on as ever
+    assert_eq!(run(&s, &t[0], seed, 3, 800, 900, 1).0, 200);
+    assert_eq!(get(&s, &t[0], "board").1["total"], json!(1));
+}
+
+#[test]
+fn in_a_week_of_table_2_an_old_launcher_is_told_to_update_and_a_new_one_plays() {
+    let s = start("table-two");
+    let t = users(&s, &["Alice", "Bob", "Carol"]);
+    let (week, seed) = week_seed(&s, &t[0]);
+    // a run of the old waves from an earlier week stays on the old waves' all-time board
+    let conn = on_table_2(&s, week);
+    let old_seed = sc64_server::survival::week_seed(&conn, week - 1);
+    conn.execute("INSERT INTO rsurv_runs (user_id, week, rounds, seconds, score, mode, seed, build, replay_id, created) SELECT id, ?1, 40, 9000, 1, 'ranked', ?2, 'ui-109', 0, 1 FROM users WHERE name = 'Carol'", [week - 1, old_seed]).unwrap();
+    std::fs::create_dir_all(s.data.join("replays")).unwrap();
+    std::fs::write(s.data.join("replays").join("0.SCFAReplay"), b"(hers)").unwrap();
+    let need = json!(sc64_server::survival::NEED_UPDATE);
+    // the old launcher: the plain sentence wherever this week is concerned, before a run and after one
+    for ask in ["seed", "board", "board?scope=week"] {
+        let (st, e) = get(&s, &t[0], ask);
+        assert!(st == 400 && e["error"] == need, "{}: {} {}", ask, st, e);
+    }
+    let (st, e) = run(&s, &t[0], seed, 3, 800, 900, 1);
+    assert!(st == 400 && e["error"] == need, "{} {}", st, e);
+    // (its other questions are still answered: last week's board, and the all-time board it knows)
+    assert_eq!(get(&s, &t[0], &format!("board?week={}", week - 1)).1["entries"][0]["name"], json!("Carol"));
+    assert_eq!(get(&s, &t[0], "board?scope=all").1["entries"][0]["name"], json!("Carol"));
+    assert_eq!(get(&s, &t[0], "me").0, 200);
+    // the new one
+    let v = get(&s, &t[0], "seed?tables=2").1;
+    assert_eq!((v["seed"].as_i64(), v["table"].as_i64(), v["min_build"].as_i64()), (Some(seed), Some(2), Some(110)), "{}", v);
+    for (n, said, option) in [(2, "&table=1", Some("1")), (3, "&table=2", Some("1")), (4, "&table=2", None), (5, "&table=1", Some("2"))] {
+        let (st, e) = run2(&s, &t[0], seed, 3, 800, 900, n, said, option);
+        assert!(st == 400 && e["error"] == json!(sc64_server::survival::OTHER_WAVES), "{} {:?}: {} {}", said, option, st, e);
+    }
+    // round 3 is not over before 440 seconds here (390 on the old waves)
+    let (st, e) = run2(&s, &t[0], seed, 3, 439, 900, 6, "&table=2", Some("2"));
+    assert_eq!(st, 400, "{}", e);
+    // rounds, then the LONGER time, then score
+    let mut n = 10;
+    let mut go = |who: usize, rounds, seconds, score| {
+        n += 1;
+        let (st, v) = run2(&s, &t[who], seed, rounds, seconds, score, n, "&table=2", Some("2"));
+        assert_eq!(st, 200, "{}", v);
+        v
+    };
+    go(0, 5, 900, 5000);
+    let v = go(0, 5, 950, 10);
+    assert_eq!((v["best_week"].as_bool(), v["rank_week"].as_i64()), (Some(true), Some(1)), "a longer life is Alice's better run: {}", v);
+    go(1, 5, 1000, 10);
+    go(2, 5, 1000, 20);
+    let names = |v: &Value| v["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let b = get(&s, &t[0], "board?tables=2").1;
+    assert_eq!((names(&b), b["table"].as_i64()), (vec!["Carol".into(), "Bob".into(), "Alice".into()], Some(2)), "{}", b);
+    assert_eq!(b["mine"]["seconds"], json!(950));
+    // the all-time boards never mix
+    let all = |q: &str| get(&s, &t[2], &format!("board?scope=all&tables=2{}", q)).1;
+    assert_eq!((names(&all("")), all("")["table"].as_i64()), (names(&b), Some(2)));
+    assert_eq!((names(&all("&table=1")), all("&table=1")["entries"][0]["rounds"].as_i64()), (vec!["Carol".to_string()], Some(40)));
+    assert_eq!(get(&s, &t[2], "board?scope=all&table=3").0, 400);
+    let me = get(&s, &t[2], "me").1;
+    assert_eq!((me["best_all"]["rounds"].as_i64(), me["best_all_old"]["rounds"].as_i64()), (Some(5), Some(40)), "{}", me);
+    // the kept replays: the top of each all-time board (a top of one: Carol's old and Carol's new; the weeks add theirs)
+    sc64_server::survival::refresh_keep(&conn, 1);
+    let kept: Vec<(i64, i64)> = conn.prepare("SELECT tbl, seconds FROM rsurv_runs WHERE keep = 1 ORDER BY tbl").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(kept, [(1, 9000), (2, 1000)]);
+    // the checker: the pending list names the table, and the verdict follows it
+    made_admin(&s, "Bob");
+    let p = get(&s, &t[1], "admin/pending?all=1").1;
+    let of = |who: &str, sec: i64| p["runs"].as_array().unwrap().iter().find(|r| r["name"] == json!(who) && r["seconds"] == json!(sec)).unwrap_or_else(|| panic!("{} {}: {}", who, sec, p)).clone();
+    let (a, c) = (of("Alice", 950), of("Carol", 1000));
+    assert_eq!((a["table"].as_i64(), of("Carol", 9000)["table"].is_null()), (Some(2), true));
+    let f = |table: Value, dead: i64| {
+        let mut f = facts(seed, 5, 10, &[(1, 300, 1), (2, 400, 2), (3, 500, 3), (4, 600, 4), (5, 700, 10)], Some(dead), 1010, "ui-110");
+        f["table"] = table;
+        f
+    };
+    let id = |r: &Value| r["run"].as_i64().unwrap();
+    assert_eq!(verify(&s, &t[1], id(&a), f(Value::Null, 950)).1["status"], json!("unchecked"), "a checker that says no table decides nothing");
+    assert_eq!(verify(&s, &t[1], id(&a), f(json!(2), 950)).1["status"], json!("verified"));
+    let v = verify(&s, &t[1], id(&c), f(json!(2), 940)).1;
+    assert!(v["status"] == json!("rejected") && v["note"].as_str().unwrap().contains("died at 940"), "{}", v);
+    assert_eq!(names(&get(&s, &t[0], "board?tables=2").1), vec!["Bob".to_string(), "Alice".to_string()]);
+}
+
+/// Every table's rows, on the columns named (or on all it has): what a migration may not change
+fn rows(conn: &rusqlite::Connection, columns: Option<&Vec<(String, Vec<String>)>>) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let list = |sql: &str, k: usize| -> Vec<String> { conn.prepare(sql).unwrap().query_map([], |r| r.get(k)).unwrap().map(Result::unwrap).collect() };
+    let cols = columns.cloned().unwrap_or_else(|| {
+        let tables = list("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", 0);
+        tables.into_iter().map(|t| { let c = list(&format!("PRAGMA table_info(\"{}\")", t), 1); (t, c) }).collect()
+    });
+    let mut out = Vec::new();
+    for (t, c) in &cols {
+        let sql = format!("SELECT {} FROM \"{}\" ORDER BY rowid", c.iter().map(|c| format!("quote(\"{}\")", c)).collect::<Vec<_>>().join("||','||"), t);
+        out.extend(list(&sql, 0).into_iter().map(|r| format!("{}: {}", t, r)));
+    }
+    (cols, out)
+}
+
+#[test]
+fn a_database_of_0_9_8_keeps_its_rows_and_gets_the_wave_tables() {
+    let dir = std::env::temp_dir().join(format!("sc64-survival-098-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = || rusqlite::Connection::open(dir.join("sc64.db")).unwrap();
+    raw().execute_batch(include_str!("data/db-0.9.8.sql")).unwrap();
+    let (cols, before) = rows(&raw(), None);
+    assert!(before.iter().filter(|r| r.starts_with("rsurv_runs: ")).count() == 3 && before.iter().filter(|r| r.starts_with("rsurv_weeks: ")).count() == 2, "{:?}", before);
+    assert!(!cols.iter().any(|(_, c)| c.contains(&"tbl".to_string())));
+    // opened twice, as at two starts
+    for _ in 0..2 {
+        drop(sc64_server::db::Db::open(&dir).unwrap());
+        assert_eq!(rows(&raw(), Some(&cols)).1, before, "every old row, in every table, as it was");
+        let conn = raw();
+        let old: Vec<i64> = conn.prepare("SELECT tbl FROM rsurv_runs UNION ALL SELECT tbl FROM rsurv_weeks").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!((old, sc64_server::survival::table2_from(&conn)), (vec![1; 5], None));
+    }
+    // (going back: the code of 0.9.8 names its columns, so its own way of writing a run still works on it, on table 1)
+    let conn = raw();
+    conn.execute("INSERT INTO rsurv_runs (user_id, week, rounds, seconds, score, mode, seed, build, replay_id, created) VALUES (1, 2973, 1, 300, 1, 'ranked', 1, 'ui-76', 9, 9)", []).unwrap();
+    assert_eq!(conn.query_row("SELECT tbl FROM rsurv_runs WHERE replay_id = 9", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    // the board of its week: Alice alone (Bob's run was rejected), the shorter time first
+    let (top, _, n) = sc64_server::survival::board_of(&conn, sc64_server::survival::Board::Week(2973), 100, None);
+    assert_eq!((top[0].seconds, top[0].rounds, n), (790, 3, 1));
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}

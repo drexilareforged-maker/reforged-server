@@ -93,6 +93,7 @@ All commands take `--data /var/lib/sc64/data`.
 | `sc64-server invite 5 --note "friends"` | Makes 5 invite codes. Each makes one account. |
 | `sc64-server invites` | Lists the codes and who used each. |
 | `sc64-server users` | Lists the accounts. |
+| `sc64-server survival-table2 next` | Reforged Survival's Ranked weeks: the new waves (game build ui-110) from the coming Monday on. A later week's number instead of `next`, `off` for never, no word to look. A week never changes its waves, and the boards never mix the two. |
 | `sc64-server ban <name>` / `unban <name>` | Bans an account and signs it out everywhere, or lets it back in. |
 
 ## Publishing an update

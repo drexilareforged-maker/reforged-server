@@ -29,6 +29,15 @@ pub struct Stream {
     pub started: Instant,
     pub last: Instant,
     pub ended: Option<Instant>,
+    /// (0.9.9, TODO 300) whether its head says that cheats were on; None: the head is not whole yet
+    cheats: Option<bool>,
+}
+
+/// (0.9.9, TODO 300) Whether a replay was played with cheats: the battle's own word, in its head and in its options. The
+/// lobby's word (setup.rs cheats()) is what its players agreed on; games started by hand with the switch on every PC
+/// would have none, and are not to count for the ratings either (games.rs).
+pub fn with_cheats(h: &sc64_replay::Header) -> bool {
+    h.cheats || h.scenario.get("Options").and_then(|o| o.get("CheatsEnabled")).and_then(|v| v.as_str()) == Some("true")
 }
 
 pub struct Live {
@@ -90,7 +99,7 @@ impl Live {
             let (name, map, players) = about();
             self.streams.insert(
                 game.to_string(),
-                Stream { game: game.to_string(), name, map, players, sender: user, data: Vec::new(), marks: Vec::new(), started: now, last: now, ended: None },
+                Stream { game: game.to_string(), name, map, players, sender: user, data: Vec::new(), marks: Vec::new(), started: now, last: now, ended: None, cheats: None },
             );
         }
         let s = self.streams.get_mut(game).unwrap();
@@ -112,6 +121,7 @@ impl Live {
             // that the game can't be watched yet.)
             let shared_since = s.marks.iter().find(|(n, _)| *n >= common).map(|(_, t)| *t);
             s.data.truncate(common);
+            s.cheats = None; // (read again: the head may be the new sender's)
             s.marks.retain(|(n, _)| *n < common);
             if let Some(t) = shared_since.filter(|_| common > 0) {
                 s.marks.push((common, t));
@@ -130,11 +140,19 @@ impl Live {
             s.data.extend_from_slice(new);
             s.marks.push((s.data.len(), now));
         }
+        if s.cheats.is_none() {
+            s.cheats = sc64_replay::header(&s.data).ok().map(|h| with_cheats(&h));
+        }
         s.last = now;
         if end {
             s.ended = Some(now);
         }
         Ok(s.data.len())
+    }
+
+    /// (0.9.9) Whether game `game`'s stream says that cheats were on
+    pub fn cheated(&self, game: &str) -> bool {
+        self.streams.get(game).map_or(false, |s| s.cheats == Some(true))
     }
 
     /// How much of the stream a watcher may have now: what came before the delay; all of it once the game has ended
@@ -292,6 +310,55 @@ mod tests {
         assert_eq!((l.available("g"), l.list()[0]["watchable"].as_bool()), (Some((0, false)), Some(false)));
         l.append("g", 1, head - 1, &a[head - 1..], false, about).unwrap();
         assert_eq!((l.available("g"), l.list()[0]["watchable"].as_bool()), (Some((a.len(), false)), Some(true)));
+    }
+
+    // (0.9.9, TODO 300) the head's word on cheats, also when it comes in parts and when another player takes over
+    #[test]
+    fn a_stream_says_that_cheats_were_on() {
+        // a head as the game writes it: the scenario with its Options in it; `mark`: the head's own byte
+        let head = |cheats: &str, mark: u8| {
+            let mut table = vec![4u8, 1];
+            table.extend(b"Options\0\x04\x01CheatsEnabled\0\x01");
+            table.extend(cheats.as_bytes());
+            table.extend(b"\0\x05\x05");
+            let mut d = b"Supreme Commander v1.50.3839\0\r\n\0Replay v1.9\r\n/maps/x/x.scmap\0\r\n\x1a\0".to_vec();
+            d.extend(2u32.to_le_bytes());
+            d.extend([4, 5]);
+            d.extend((table.len() as u32).to_le_bytes());
+            d.extend(&table);
+            d.extend([0, mark, 0]);
+            d.extend(777u32.to_le_bytes());
+            d.extend(b"beats");
+            d
+        };
+        let (on, off) = (head("true", 0), head("false", 0));
+        assert_eq!(sc64_replay::header(&on).unwrap().scenario["Options"]["CheatsEnabled"], "true");
+        let mut l = Live { delay: Duration::ZERO, ..Default::default() };
+        l.append("g", 1, 0, &on[..60], false, about).unwrap();
+        assert!(!l.cheated("g"), "not known yet");
+        l.append("g", 1, 60, &on[60..], false, about).unwrap();
+        assert!(l.cheated("g") && !l.cheated("another"));
+        l.append("h", 1, 0, &off, true, about).unwrap();
+        assert!(!l.cheated("h"));
+        l.append("h", 2, 0, &on, false, about).unwrap();
+        assert!(l.cheated("h"), "the one who takes over sends the head anew");
+        assert!(with_cheats(&sc64_replay::header(&head("false", 1)).unwrap()), "the head's own mark is enough");
+        assert!(!with_cheats(&sc64_replay::header(&off).unwrap()));
+    }
+
+    // Real recordings, when a folder of them is named: SC64_CHEAT_REPLAYS=<folder>, files on-*.SCFAReplay and off-*.SCFAReplay
+    #[test]
+    fn real_recordings_say_it_too() {
+        let Ok(dir) = std::env::var("SC64_CHEAT_REPLAYS") else { return };
+        let mut seen = (0, 0);
+        for f in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let h = sc64_replay::header(&std::fs::read(f.path()).unwrap()).unwrap();
+            assert_eq!(with_cheats(&h), name.starts_with("on-"), "{}", name);
+            if name.starts_with("on-") { seen.0 += 1 } else { seen.1 += 1 }
+        }
+        println!("recordings with cheats {}, without {}", seen.0, seen.1);
+        assert!(seen.0 > 0 && seen.1 > 0);
     }
 
     #[test]

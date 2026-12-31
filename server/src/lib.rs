@@ -8,11 +8,13 @@ pub mod chat;
 pub mod community;
 pub mod db;
 pub mod downloads;
+pub mod emblems;
 pub mod games;
 pub mod guard;
 pub mod launchlog;
 pub mod live;
 pub mod lobby;
+pub mod mission;
 pub mod more;
 pub mod problems;
 pub mod proxyproto;
@@ -26,6 +28,7 @@ pub mod safety;
 pub mod setup;
 pub mod social;
 pub mod survival;
+pub mod campaign;
 pub mod vault;
 pub mod words;
 pub mod zipfile;
@@ -167,6 +170,7 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
     });
     // (0.9.0) the remote relays: read now, so that the first Launch knows them, and again every few seconds
     remote::refresh(&app);
+    more::refresh_emblems(&app);
     more::backfill_replay_lengths(&app);
     more::backfill_lists(app.clone());  // (0.9.2)
     // (0.6.0) old replays let go, at the start and every six hours (src/safety.rs); (0.7.3) and the problem reports
@@ -179,6 +183,7 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
                     let db = app.db.lock().unwrap();
                     // (0.8.0) the top of the survival boards keep their replays: marked before the pruning
                     survival::refresh_keep(&db.conn, survival::TOP);
+                    campaign::refresh_keep(&db.conn, campaign::TOP);
                     (safety::prune_replays(&db.conn, &app.data), chat::prune(&db.conn))
                 };
                 if lines > 0 {
@@ -211,6 +216,9 @@ pub async fn start_with(cfg: Config, limits: guard::Limits) -> Result<Running, S
                 social::match_queue(&app);
                 if beat % 12 == 0 {
                     more::sweep_minute(&app);
+                }
+                if beat % 120 == 0 {
+                    more::refresh_emblems(&app);  // (ten minutes)
                 }
             }
         });

@@ -113,12 +113,20 @@ pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
 
 // (0.9.8: a line keeps the name its writer had when they said it: the first name given up after it, else the one now)
 const LINE_COLS: &str = "m.id, m.room_id, m.user_id,
-    COALESCE((SELECT o.name FROM old_names o WHERE o.user_id = m.user_id AND o.at > m.at ORDER BY o.at LIMIT 1), u.name), m.text, m.at";
+    COALESCE((SELECT o.name FROM old_names o WHERE o.user_id = m.user_id AND o.at > m.at ORDER BY o.at LIMIT 1), u.name), m.text, m.at,
+    COALESCE(u.avatar, ''), COALESCE((SELECT e.kind || ':' || e.step FROM user_emblems e WHERE e.user_id = u.id AND e.kind = u.emblem), '')";
 
 fn line_of(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let user: i64 = r.get(2)?;
-    Ok(json!({ "id": r.get::<_, i64>(0)?, "room": r.get::<_, i64>(1)?, "user": user, "name": r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-               "text": r.get::<_, String>(4)?, "at": r.get::<_, i64>(5)?, "info": user == 0 }))
+    let mut v = json!({ "id": r.get::<_, i64>(0)?, "room": r.get::<_, i64>(1)?, "user": user, "name": r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+               "text": r.get::<_, String>(4)?, "at": r.get::<_, i64>(5)?, "info": user == 0 });
+    for (k, col) in [("avatar", 6), ("emblem", 7)] {
+        let s: String = r.get(col)?;
+        if !s.is_empty() {
+            v[k] = json!(s);
+        }
+    }
+    Ok(v)
 }
 
 /// The newest line's number (the events' seq); it only grows, lines let go or not
@@ -258,6 +266,10 @@ async fn overview(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Que
     let two = q.get("v").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1) >= 2;
     let online = online_now(&app);
     let db = app.db.lock().unwrap();
+    let person = |id: i64, mut v: Value| {
+        db.put_look(id, &mut v);
+        v
+    };
     let c = &db.conn;
     let mut st = c
         .prepare(
@@ -279,7 +291,7 @@ async fn overview(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Que
             "SELECT COUNT(*) FROM chat_messages WHERE room_id = ?1 AND id > ?2 AND user_id NOT IN (0, ?3) AND user_id NOT IN (SELECT blocked_id FROM chat_blocks WHERE user_id = ?3)",
             params![id, read_to, user.id],
         );
-        let who: Vec<Value> = members(c, id).into_iter().map(|(m, n)| json!({ "id": m, "name": n, "online": online.contains(&m) })).collect();
+        let who: Vec<Value> = members(c, id).into_iter().map(|(m, n)| person(m, json!({ "id": m, "name": n, "online": online.contains(&m) }))).collect();
         rooms.push(json!({ "id": id, "kind": "private", "name": name, "members": who, "unread": unread, "last": last }));
     }
     let mut on: Vec<(i64, String)> = Vec::new();
@@ -294,7 +306,7 @@ async fn overview(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Que
     let blocked: Vec<String> = st.query_map(params![user.id], |r| r.get(0)).map(|i| i.filter_map(Result::ok).collect()).unwrap_or_default();
     Ok(Json(json!({
         "seq": seq(c), "me": { "id": user.id, "name": user.name }, "rooms": rooms,
-        "online": on.into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(), "online_count": total, "blocked": blocked,
+        "online": on.into_iter().map(|(id, name)| person(id, json!({ "id": id, "name": name }))).collect::<Vec<_>>(), "online_count": total, "blocked": blocked,
     })))
 }
 

@@ -146,6 +146,11 @@ impl Setup {
         s.slots = (1..=spots as u32).map(|spot| Slot::open(spot)).collect();
         let g = given.cloned().unwrap_or(Value::Null);
         for (k, v) in g.get("options").and_then(Value::as_object).cloned().unwrap_or_default() {
+            // (0.9.9) a new lobby never begins with cheats: the host switches them on in it, before everyone's eyes
+            // (nor does one become a campaign mission's by its options: mission.rs)
+            if k == "CheatsEnabled" || k == "ReforgedCoop" {
+                continue;
+            }
             let mut one = Map::new();
             one.insert(k, v);
             let _ = s.set_options(&one);
@@ -243,8 +248,17 @@ impl Setup {
         s.slots.sort_by_key(|x| x.spot);
         // (0.7.1: a save's seats with one colour twice, or none, shown and started with the first free ones)
         s.unique_colors();
+        if s.campaign() {
+            s.check_saved_mission()?;
+        }
         s.add_member(host, 0);
         Ok(s)
+    }
+
+    /// (0.9.9, TODO 300) Whether the game would be played with cheats. The one word on it: the lobby list, the lobby's
+    /// members and their launchers (which start the game with its switch) all have it from here.
+    pub fn cheats(&self) -> bool {
+        self.options.get("CheatsEnabled").and_then(Value::as_str) == Some("true")
     }
 
     pub fn is_resume(&self) -> bool {
@@ -312,12 +326,14 @@ impl Setup {
             self.rev += 1;
             return;
         }
-        let color = self.free_color();
+        let (color, mission) = (self.free_color(), self.campaign());
         match self.slots.iter_mut().find(|s| s.kind == Kind::Open) {
             Some(s) => {
                 s.kind = Kind::Player;
                 s.user = Some(user);
-                s.faction = faction.min(FACTIONS);
+                if !mission {
+                    s.faction = faction.min(FACTIONS);  // (a mission's players share its one army)
+                }
                 s.color = color;
             }
             None => self.observers.push(user),
@@ -370,11 +386,10 @@ impl Setup {
             } else if !v.is_null() {
                 option_value(v)?;
             }
-            // (2026-12-10) An online game never has cheats: the launcher's Cheats option is the Skirmish page's alone
-            // (its data.js CheatsEnabled, skirmishOnly, which no lobby sends), so only a hand-made request could set it;
-            // the engine would otherwise start every player's game with the cheat tools on.
-            if k == "CheatsEnabled" && !v.is_null() && v.as_str() != Some("false") {
-                return Err("Cheats are for Skirmish games only.".into());
+            // (0.9.9, TODO 300) Cheats: "true" or "false" and nothing else, so that what the lobby says of them (cheats())
+            // and what the games make of the option can never differ. Which lobbies may have them: lobby.rs host_change.
+            if k == "CheatsEnabled" && !v.is_null() && !matches!(v.as_str(), Some("true" | "false")) {
+                return Err("Cheats are on or off.".into());
             }
         }
         let new_keys = o.iter().filter(|(k, v)| !v.is_null() && !self.options.contains_key(*k)).count();
@@ -526,6 +541,12 @@ impl Setup {
         if self.is_resume() {
             return Err("A resumed game keeps its save's map, options and armies: only who sits where changes.".into());
         }
+        if self.campaign() {
+            return self.mission_change(op);
+        }
+        if op.pointer("/options/ReforgedCoop").is_some() {
+            return Err("A campaign mission has a lobby of its own.".into());
+        }
         if let Some(map) = op.get("map") {
             let map = map.as_str().unwrap_or("");
             if !valid_map(map) {
@@ -635,6 +656,9 @@ impl Setup {
     ///   { "observe": true }   watch instead (the start is open again)
     ///   { "faction": f }, { "team": t }, { "color": c }   their army's
     pub fn member_change(&mut self, user: i64, op: &Value) -> Result<(), String> {
+        if self.campaign() {
+            return Err("A mission's players share one army: the host sets it up.".into());
+        }
         // A resumed game: a member takes an empty player's seat (their own, or one whose player isn't here) or leaves
         // theirs to watch; the army itself (faction, team, colour) is the save's.
         if self.is_resume() {
@@ -841,7 +865,13 @@ mod tests {
         assert!(s.host_change(&json!({ "options": { "UnitCap": "4000", "Victory": null } })).is_ok());
         assert_eq!(s.options.get("UnitCap"), Some(&json!("4000")));
         assert!(s.host_change(&json!({ "options": { "UnitCap": { "a": 1 } } })).is_err());
-        assert!(s.host_change(&json!({ "options": { "CheatsEnabled": "true" } })).is_err(), "no cheats online");
+        // (0.9.9) cheats: on or off, and nothing else
+        for odd in [json!(true), json!("True"), json!("on"), json!(1)] {
+            assert!(s.host_change(&json!({ "options": { "CheatsEnabled": odd } })).is_err());
+            assert!(!s.cheats());
+        }
+        assert!(s.host_change(&json!({ "options": { "CheatsEnabled": "true" } })).is_ok() && s.cheats());
+        assert!(s.host_change(&json!({ "options": { "CheatsEnabled": null } })).is_ok() && !s.cheats());
         assert!(s.host_change(&json!({ "options": { "CheatsEnabled": "false", "SC64AITakeover": "teammate" } })).is_ok());
         assert_eq!(s.options.get("SC64AITakeover"), Some(&json!("teammate")));
         assert!(s.host_change(&json!({ "map": "SCMP_001", "spots": 2 })).is_ok());

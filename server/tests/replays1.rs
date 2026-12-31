@@ -310,7 +310,7 @@ fn the_replays_stored_before_become_public_72_hours_after_the_migration() {
     let old_hand = seed_game(&c, "h-old", "SCMP_010", &[(alice.id, "Alice")], t0 - 86400, 10, &s1.data, true);
     let opted = seed_game(&c, "g-optout", "SCMP_011", &[(alice.id, "Alice"), (bob.id, "Bob")], t0 - 3600, 10, &s1.data, false);
     // a database as 0.8.0 left it: no public_from, no share_replays
-    c.execute_batch("ALTER TABLE replays DROP COLUMN public_from; ALTER TABLE users DROP COLUMN share_replays;").unwrap();
+    c.execute_batch("ALTER TABLE replays DROP COLUMN public_from; ALTER TABLE users DROP COLUMN share_replays; ALTER TABLE games DROP COLUMN cheats;").unwrap();
     drop(c);
 
     // the new server's first start migrates it
@@ -322,6 +322,8 @@ fn the_replays_stored_before_become_public_72_hours_after_the_migration() {
     assert!(f >= t0 + 72 * 3600 && f <= t1 + 72 * 3600 + 5, "public 72 hours after the migration: {} vs {}", f, t0 + 72 * 3600);
     assert_eq!(from(opted), Some(f), "the same moment for every old online game");
     assert_eq!(from(old_hand), None, "an old hand upload (no game) never becomes public");
+    let (games, cheats): (i64, i64) = c.query_row("SELECT COUNT(*), SUM(cheats) FROM games", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(games > 0 && cheats == 0, "(0.9.9) the games of before had no cheats: {} of {}", cheats, games);
     let _ = carol;
 
     // before: private to its players; a stranger sees nothing, takes nothing

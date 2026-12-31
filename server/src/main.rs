@@ -20,6 +20,7 @@
 //   sc64-server launch-stats [--days N]                                (0.8.2) how online starts ended: counts by class (30 days unless said, 0 = all)
 //   sc64-server reset-code <name>                                      a one-time code (a day) the player sets a new password with
 //   sc64-server crashes  /  crash <id>                                 players' crash reports, and one report's log
+//   sc64-server survival-table2 [next|WEEK|off]                        Reforged Survival's Ranked weeks: from which one the new waves are played (no word: show)
 //   sc64-server keygen <key file>       a new update-signing key (keep it on your own PC); prints its public half
 //   sc64-server sign <key file> launcher|game <version> <file> [--notes <text>]
 //                                       the file's entry for the update manifest (its SHA-256, size and signature)
@@ -40,6 +41,9 @@ fn usage() -> ! {
          sc64-server mute NAME [--hours N] | unmute NAME | admin NAME on|off | reports [--all] | report-done ID   [--data DIR]\n       \
          sc64-server maps [--all] | approve-map ID | reject-map ID [--note T] | notice TEXT [--minutes N] | notice --clear | games | launch-stats [--days N]   [--data DIR]\n       \
          sc64-server signup open|invite | vault-uploads on|off | shared-files approved|open | approve-mod ZIP|HASH [--name T] | mod-requests | bad-names   [--data DIR]
+                sc64-server emblem NAME give|take early|contributor|tester | emblems [NAME]   [--data DIR]
+                sc64-server campaign-runs [--limit N] | campaign-remove RUN [--note TEXT] | campaign-restore RUN   [--data DIR]
+                sc64-server survival-table2 [next|WEEK|off]   [--data DIR]
                 sc64-server keygen KEYFILE | sign KEYFILE launcher|game VERSION FILE [--notes TEXT]
                 sc64-server sign-mod KEYFILE ZIP --folder F --uid U --version V --url URL --content HASH --unpacked N"
     );
@@ -220,6 +224,60 @@ fn main() {
             } else {
                 no_account(name);
             }
+        }
+        // (emblems.rs) the emblems an administrator gives, and who has what
+        "emblem" => {
+            let (Some(name), Some(how @ ("give" | "take")), Some(kind)) = (words.get(1), words.get(2).map(String::as_str), words.get(3)) else { usage() };
+            let db = open();
+            let Some(u) = db.user_id(name) else { no_account(name) };
+            now_called(&db, name);
+            match db.give_emblem(u.id, kind, how == "give") {
+                Ok(new) => println!("{} {} the emblem {}{}", u.name, if how == "give" { "has" } else { "does not have" }, kind, if new { "" } else { " (as before)" }),
+                Err(e) => fail(&e),
+            }
+        }
+        "emblems" => {
+            let db = open();
+            match words.get(1) {
+                Some(name) => {
+                    let Some(u) = db.user_id(name) else { no_account(name) };
+                    for e in db.emblems(u.id) {
+                        println!("{}  {} step {} ({})  since {}", u.name, e["kind"].as_str().unwrap_or(""), e["step"], e["n"], stamp(e["since"].as_i64().unwrap_or(0)));
+                    }
+                }
+                None => {
+                    for (name, kind, since) in db.emblems_given() {
+                        println!("{}  {}  since {}", kind, name, stamp(since));
+                    }
+                }
+            }
+        }
+        // (campaign.rs) the boards for campaign missions by time: the newest runs; one taken off the boards, or put back as not checked
+        "campaign-runs" => {
+            for (id, name, mission, difficulty, seconds, loaded, build, state, note, created) in open().camp_runs(opt("--limit").and_then(|n| n.parse().ok()).unwrap_or(50)) {
+                println!("#{}  {}  {}  {} difficulty {}  {} s{}  {}  {}{}", id, stamp(created), name, mission, difficulty, seconds, if loaded { " (from a save)" } else { "" }, build, state,
+                         if note.is_empty() { String::new() } else { format!(": {}", note) });
+            }
+        }
+        // (survival.rs) the first Ranked week on the new waves (wave table 2): shown, set to the coming Monday's or a later week, or taken back
+        "survival-table2" => {
+            use sc64_server::survival::week_start;
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let (this, table, from) = open().survival_table2(words.get(1).map(String::as_str), t).unwrap_or_else(|e| fail(&e));
+            println!("this week: {} (from {}), wave table {}", this, stamp(week_start(this)), table);
+            match from {
+                Some(w) => println!("wave table 2 from week {} (from {})", w, stamp(week_start(w))),
+                None => println!("no week is set for wave table 2: Ranked stays on table 1"),
+            }
+        }
+        "campaign-remove" | "campaign-restore" => {
+            let Some(id) = words.get(1).and_then(|n| n.parse::<i64>().ok()) else { usage() };
+            let remove = words[0] == "campaign-remove";
+            let note = if remove { opt("--note").unwrap_or_else(|| "removed by an administrator".into()) } else { String::new() };
+            if !open().set_camp_run(id, if remove { sc64_server::survival::REJECTED } else { sc64_server::survival::NOT_CHECKED }, &note, "") {
+                fail("no such run (see campaign-runs)");
+            }
+            println!("run {} {}", id, if remove { "is off the boards" } else { "is back on the boards, not checked" });
         }
         "reports" => {
             for r in open().reports(has("--all")) {

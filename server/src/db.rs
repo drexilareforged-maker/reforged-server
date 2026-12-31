@@ -118,6 +118,8 @@ impl Db {
         crate::records::migrate(&conn)?;
         crate::chat::migrate(&conn)?;
         crate::survival::migrate(&conn)?;
+        crate::campaign::migrate(&conn)?;
+        crate::emblems::migrate(&conn)?;
         Ok(Db { conn })
     }
 

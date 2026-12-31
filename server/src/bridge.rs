@@ -383,7 +383,7 @@ mod tests {
         ls.lock().unwrap().leave(id, 2);
         until("the leg closed", || legs.len() == 1 && old.upgrade().is_none()).await;
         assert_eq!(reserved(&ls.lock().unwrap()), 2, "kept free for the one who may come back");
-        ls.lock().unwrap().rejoin(id, u(2), "ui-1", 1).unwrap();
+        ls.lock().unwrap().rejoin(id, u(2), "ui-1", 1, "").unwrap();
         until("the leg is back", || legs.len() == 2).await;
         assert_eq!(legs.get(id, 2).unwrap().want.ticket, tickets[&2]);
         // another ticket: another leg

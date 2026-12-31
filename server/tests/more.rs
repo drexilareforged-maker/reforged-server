@@ -364,13 +364,31 @@ fn games_settled_by_the_sweep() {
     use sc64_server::records::Army;
     let armies = |a: i64, b: i64| vec![Army { army: 1, user_id: Some(a), name: "Erin".into(), ai: String::new(), team: 0, faction: 1 },
                                        Army { army: 2, user_id: Some(b), name: "Frank".into(), ai: String::new(), team: 0, faction: 2 }];
-    let one = db.game_start("g-one", "One", "SCMP_009", &armies(ids[0], ids[1]), 0, false).unwrap();
-    let none = db.game_start("g-none", "None", "SCMP_009", &armies(ids[0], ids[1]), 0, false).unwrap();
-    assert!(db.game_start("g-one", "One", "SCMP_009", &armies(ids[0], ids[1]), 0, false).is_none(), "a second launched changes nothing");
+    let one = db.game_start("g-one", "One", "SCMP_009", &armies(ids[0], ids[1]), 0, false, false).unwrap();
+    let none = db.game_start("g-none", "None", "SCMP_009", &armies(ids[0], ids[1]), 0, false, false).unwrap();
+    assert!(db.game_start("g-one", "One", "SCMP_009", &armies(ids[0], ids[1]), 0, false, false).is_none(), "a second launched changes nothing");
     db.add_game_report(one, ids[0], &json!([{ "army": 1, "result": "victory", "seq": 2 }, { "army": 2, "result": "defeat", "seq": 1 }]), 4000);
     assert!(sc64_server::games::settle(&db, one, false, false).is_none(), "waits for the other player's");
     let line = sc64_server::games::settle(&db, one, true, false).unwrap();
     assert!(line.contains("not rated: Only one player's launcher reported the result."), "{}", line);
+    // (0.9.9) a game with cheats: both players' launchers agree on its end, and it is not rated all the same
+    let cheats = db.game_start("g-cheats", "Cheats", "SCMP_009", &armies(ids[0], ids[1]), 0, false, true).unwrap();
+    let before = (db.rating(ids[0]).0.shown(), db.rating(ids[1]).0.shown());
+    let won = json!([{ "army": 1, "result": "victory", "seq": 2 }, { "army": 2, "result": "defeat", "seq": 1 }]);
+    db.add_game_report(cheats, ids[0], &won, 4000);
+    db.add_game_report(cheats, ids[1], &won, 4000);
+    let line = sc64_server::games::settle(&db, cheats, false, false).unwrap();
+    assert!(line.contains("not rated: Cheats were on."), "{}", line);
+    let g = db.game(cheats).unwrap();
+    assert!(g.cheats && !g.rated && !db.game(one).unwrap().cheats);
+    assert_eq!(before, (db.rating(ids[0]).0.shown(), db.rating(ids[1]).0.shown()));
+    // (0.9.9, TODO 300) the same from a lobby that said nothing of cheats, when the battle's own recording says them
+    let told = db.game_start("g-told", "Told", "SCMP_009", &armies(ids[0], ids[1]), 0, false, false).unwrap();
+    assert!(db.game_had_cheats("g-told") && !db.game_had_cheats("g-told") && !db.game_had_cheats("no-such-game"));
+    db.add_game_report(told, ids[0], &won, 4000);
+    db.add_game_report(told, ids[1], &won, 4000);
+    assert!(sc64_server::games::settle(&db, told, false, false).unwrap().contains("not rated: Cheats were on."));
+    assert_eq!(before, (db.rating(ids[0]).0.shown(), db.rating(ids[1]).0.shown()));
     let running = std::collections::BTreeSet::from(["g-none".to_string()]);
     assert!(sc64_server::games::sweep(&db, &running).is_empty(), "a game still being played is left alone");
     assert!(sc64_server::games::settle(&db, none, false, true).unwrap().contains("no result"));

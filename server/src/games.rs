@@ -3,10 +3,11 @@
 // those reports: its result for the match history and, when it counts, the players' ratings.
 //   A report is complete when every army has a result and someone won or all drew (a player who left early sends one
 //   that isn't). Complete reports that disagree on who won: "disputed", nothing rated.
-//   Rated: players only (no AI), two sides at least, no sim mods, not a resumed save, three minutes of game at least,
+//   Rated: players only (no AI), two sides at least, no sim mods, no cheats, not a resumed save, three minutes of game at least,
 //   and two players' launchers agreeing on the result (one alone can't rate a game it reports: it waits ten minutes
 //   for another, then the game is kept unrated).
 //   Ranks: the winning side first; the others by when their last army fell (later is better); a draw ranks all equal.
+//   A campaign mission (mission.rs) is never rated: its players share the first army, and that army's end is everybody's.
 //   Teams by the lobby's team numbers, team 0 being each army on its own (free for all).
 use crate::db::{now, Db};
 use crate::ratings::{rate, Rating};
@@ -44,6 +45,15 @@ pub fn settle(db: &Db, id: i64, force_single: bool, force: bool) -> Option<Strin
     let armies = db.game_armies(id);
     let reports = db.game_reports(id);
     let beats = reports.iter().map(|r| r.2).max().unwrap_or(0);
+    if crate::mission::is_mission(&g.map) {
+        let end = reports.iter().find_map(|r| results_of(&r.1).remove(&1)).map(|(w, _)| w);
+        if end.is_none() && !force {
+            return None;
+        }
+        let results: Vec<(i64, String)> = end.iter().flat_map(|w| armies.iter().map(move |(a, ..)| (a.army, w.clone()))).collect();
+        db.finish_game(id, if end.is_some() { "done" } else { "no result" }, false, "A campaign mission.", beats, &results, &[]);
+        return Some(format!("game {} ({}): a campaign mission, {}", id, g.name, end.as_deref().unwrap_or("no result")));
+    }
     let complete: Vec<(i64, BTreeMap<i64, (String, i64)>)> = reports
         .iter()
         .map(|(user, results, _, _)| (*user, results_of(results)))
@@ -80,6 +90,8 @@ pub fn settle(db: &Db, id: i64, force_single: bool, force: bool) -> Option<Strin
         why = "It needs two sides of players.".into();
     } else if g.mods > 0 {
         why = "Sim mods were on.".into();
+    } else if g.cheats {
+        why = "Cheats were on.".into();
     } else if g.resumed {
         why = "A saved game resumed.".into();
     } else if beats < MIN_RATED_BEATS {

@@ -199,6 +199,7 @@ pub fn rate_lobby(app: &App, v: &mut Value) {
                 if let Some(c) = db.country(id).filter(|c| !c.is_empty()) {
                     m["country"] = json!(c);
                 }
+                db.put_look(id, m);
             }
         }
     }
@@ -236,7 +237,7 @@ pub fn rate_list(app: &App, list: &mut [Value]) {
 
 /// The host's game began the battle (api.rs launched): the game and its armies as the lobby set them.
 pub fn record_game_start(app: &App, lobby_id: u64) {
-    let (game, name, map, armies, mods, resumed) = {
+    let (game, name, map, armies, mods, resumed, cheats) = {
         let l = app.lobbies.lock().unwrap();
         let Some(lobby) = l.map.get(&lobby_id) else { return };
         let Some(s) = &lobby.setup else { return };
@@ -253,9 +254,9 @@ pub fn record_game_start(app: &App, lobby_id: u64) {
                 Army { army: i as i64 + 1, user_id: user, name, ai, team: x.team as i64, faction: x.faction as i64 }
             })
             .collect();
-        (lobby.game.clone(), lobby.name.clone(), s.map.clone(), armies, s.mods.len() as i64, s.is_resume())
+        (lobby.game.clone(), lobby.name.clone(), s.map.clone(), armies, s.mods.len() as i64, s.is_resume(), s.cheats())
     };
-    if let Some(id) = app.db.lock().unwrap().game_start(&game, &name, &map, &armies, mods, resumed) {
+    if let Some(id) = app.db.lock().unwrap().game_start(&game, &name, &map, &armies, mods, resumed, cheats) {
         println!("sc64-server: game {} ({}) began: {} armies", id, name, armies.len());
     }
 }
@@ -318,6 +319,10 @@ async fn player(State(app): State<Arc<App>>, headers: HeaderMap, Path(name): Pat
         for k in ["muted_until", "banned"] {
             p.as_object_mut().unwrap().remove(k);
         }
+        // (the boards end at their hundredth place: the exact number of rounds is for the player alone)
+        for e in p["emblems"].as_array_mut().into_iter().flatten().filter(|e| e["kind"] == "rounds") {
+            e.as_object_mut().unwrap().remove("n");
+        }
     }
     // (0.7.3) their last games: only those the caller played in too (their own page: all theirs; admins: all)
     p["recent"] = json!(db.games_seen(me.id, db.is_admin(me.id), Some(id), 20));
@@ -374,7 +379,17 @@ async fn live_post(State(app): State<Arc<App>>, headers: HeaderMap, Path(game): 
     if offset == 0 && body.len() >= 32 && !body.windows(17).take(64).any(|w| w == b"Supreme Commander") {
         return Err(bad("That isn't a Forged Alliance replay."));
     }
-    let n = app.live.lock().unwrap().append(&game, user.id, offset, &body, end, move || about).map_err(bad)?;
+    // (0.9.9, TODO 300) a battle whose own recording says that cheats were on never counts for the ratings, whatever its
+    // lobby said: any player's first part, or the stream's head once it is whole
+    let own = offset == 0 && sc64_replay::header(&body).map_or(false, |h| crate::live::with_cheats(&h));
+    let (n, cheated) = {
+        let mut l = app.live.lock().unwrap();
+        let n = l.append(&game, user.id, offset, &body, end, move || about).map_err(bad)?;
+        (n, own || l.cheated(&game))
+    };
+    if cheated && app.db.lock().unwrap().game_had_cheats(&game) {
+        println!("sc64-server: game {}: its recording says cheats were on, its lobby did not: not rated", game);
+    }
     Ok(Json(json!({ "have": n })))
 }
 
@@ -736,6 +751,13 @@ p{{color:#6f7f95;font-size:12.5px;margin-top:22px}}</style></head><body>
 // --- once a minute, and once at the start ---
 
 /// The games no longer running settled, and live streams done with let go.
+/// The earned emblems, from the records as they are now (emblems.rs)
+pub fn refresh_emblems(app: &App) {
+    if let Err(e) = app.db.lock().unwrap().refresh_emblems() {
+        println!("sc64-server: the emblems stay as they were: {}", e);
+    }
+}
+
 pub fn sweep_minute(app: &App) {
     let running: BTreeSet<String> = app.lobbies.lock().unwrap().map.values().filter(|l| l.in_game && !l.closed && !l.members.is_empty()).map(|l| l.game.clone()).collect();
     for line in crate::games::sweep(&app.db.lock().unwrap(), &running) {

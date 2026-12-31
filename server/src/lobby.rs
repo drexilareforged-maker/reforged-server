@@ -13,6 +13,7 @@ use crate::auto::{self, Auto};
 use crate::bridge;
 use crate::db::{random_code, User};
 use crate::launchlog::{self, LaunchEnd, LaunchLog, Reach};
+use crate::mission;
 use crate::remote::{self, GameRelay, PingInfo, RelayPolicy};
 use crate::setup::{Kind, Setup};
 use rand::Rng;
@@ -189,6 +190,24 @@ pub fn observers_allowed(s: &Setup) -> bool {
     s.options.get("LobbyObservers").and_then(Value::as_str) != Some("none")
 }
 
+/// (0.9.9, TODO 300) The first launcher that shows a lobby's cheats and starts its game with them. An older one drops the
+/// option: its game would play without cheats, and part from the others.
+pub const CHEATS_LAUNCHER: (u32, u32, u32) = (0, 23, 22);
+
+/// Whether a launcher of that version (as it says it: "0.23.22") knows a lobby's cheats; one that has not said it: no
+pub fn knows_cheats(launcher: &str) -> bool {
+    launcher_is(launcher, CHEATS_LAUNCHER)
+}
+
+/// Whether a launcher's version, as it says it, is `least` or newer; one that has not said it: no
+pub fn launcher_is(launcher: &str, least: (u32, u32, u32)) -> bool {
+    let mut parts = launcher.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten(), parts.next()) {
+        (Some(a), Some(b), Some(c), None) => (a, b, c) >= least,
+        _ => false,
+    }
+}
+
 impl Lobby {
     fn push(&mut self, kind: &str, user: Option<User>) {
         self.push_text(kind, user, None);
@@ -219,6 +238,10 @@ impl Lobby {
             "max_players": max, "version": self.version, "in_game": self.in_game || self.starting, "locked": self.locked,
             "mode": self.mode, "resume": self.setup.as_ref().map_or(false, |s| s.is_resume()), "mods": self.setup.as_ref().map_or(0, |s| s.mods.len()),
             "queue": self.queue,
+            // (0.9.9: always there, true or false; a launcher offers the option only where it is)
+            "cheats": self.setup.as_ref().map_or(false, |s| s.cheats()),
+            // (0.9.9, TODO 265: a campaign mission's lobby, mission.rs)
+            "campaign": self.campaign(),
             "age": self.created.elapsed().as_secs(),
         });
         if let Some(s) = &self.setup {
@@ -228,6 +251,9 @@ impl Lobby {
             // (a resumed game's empty seat is free too: anyone may take it)
             v["open"] = json!(if s.is_resume() { s.slots.iter().filter(|x| x.kind == Kind::Player && x.user.is_none()).count() } else { count(Kind::Open) });
             v["watching"] = json!(s.observers.len());
+            if s.campaign() {
+                v["difficulty"] = s.options.get("Difficulty").cloned().unwrap_or(Value::Null);
+            }
         }
         if self.auto.is_some() {
             v["auto"] = json!(true);
@@ -237,6 +263,11 @@ impl Lobby {
             v["game"] = json!(self.game);
         }
         v
+    }
+
+    /// (0.9.9, TODO 265) Whether it is a campaign mission's lobby (mission.rs)
+    pub fn campaign(&self) -> bool {
+        self.setup.as_ref().map_or(false, |s| s.campaign())
     }
 
     /// The players in starts (their accounts): the list's average rating is theirs.
@@ -311,6 +342,17 @@ impl Lobby {
             if m.relay_proto < remote::PROTO && (m.ping.is_some() || m.cpu.is_some()) {
                 o["old_launcher"] = json!(true);
             }
+            // (0.9.9: with cheats on, whose launcher keeps the game from starting: launch_problems)
+            if self.setup.as_ref().map_or(false, |s| s.cheats()) && !knows_cheats(&m.launcher) {
+                o["cheats_old"] = json!(true);
+            }
+            // (and in a mission's lobby: whose launcher, whose game)
+            if self.campaign() && !mission::knows(&m.launcher) {
+                o["campaign_old"] = json!(true);
+            }
+            if self.campaign() && !mission::plays(&m.version) {
+                o["build_old"] = json!(true);
+            }
             o
         }).collect::<Vec<_>>());
         v["files"] = json!(self.files.keys().map(|(k, n)| json!({ "kind": k, "name": n })).collect::<Vec<_>>());
@@ -341,8 +383,8 @@ impl Lobby {
     // What stops the host's Launch now, in a sentence each (empty: nothing)
     pub fn launch_problems(&self) -> Vec<String> {
         let Some(s) = &self.setup else { return vec!["This lobby's setup is in the game.".into()] };
-        let mut out = Vec::new();
-        if s.armies() < 2 {
+        let mut out = if s.campaign() { mission::problems(self, s) } else { Vec::new() };
+        if s.armies() < 2 && !s.campaign() {
             out.push("A battle needs two armies at least: add a player or an AI.".to_string());
         }
         if s.is_resume() && self.save_file.is_none() {
@@ -352,12 +394,18 @@ impl Lobby {
             if m.user.id != self.host && !m.ready {
                 out.push(format!("{} isn't Ready.", m.user.name));
             }
-            if m.user.id != self.host && !self.version.is_empty() && m.version != self.version {
+            if m.user.id != self.host && !self.version.is_empty() && m.version != self.version && !(s.campaign() && !mission::plays(&m.version)) {
                 out.push(format!("{} has game version {}, the host {}: both need the same.", m.user.name, if m.version.is_empty() { "unknown" } else { &m.version }, self.version));
             }
             // (U1, 2026-12-11) the host's "Observers: not allowed": nobody may watch, the host neither
             if !observers_allowed(s) && s.observers.contains(&m.user.id) {
                 out.push(format!("{} is watching, and this game allows no observers.", m.user.name));
+            }
+            // (0.9.9) everyone, the host and who watches too: each plays the whole game on their own PC
+            if s.cheats() && !knows_cheats(&m.launcher) {
+                let has = if m.launcher.is_empty() { "of an unknown version".to_string() } else { m.launcher.clone() };
+                let (a, b, c) = CHEATS_LAUNCHER;
+                out.push(format!("Cheats are on, and {}'s launcher is {}: it needs {}.{}.{} or newer.", m.user.name, has, a, b, c));
             }
         }
         out
@@ -485,6 +533,14 @@ impl Lobbies {
         (id, ticket)
     }
 
+    /// (0.9.9, TODO 265) A new lobby for a campaign mission (mission.rs), `host` leading. Err: why not.
+    pub fn create_mission(&mut self, host: User, new: NewLobby) -> Result<(u64, [u8; 16]), String> {
+        let setup = Setup::mission(&new.map, new.max_players, host.id, new.faction, new.setup.as_ref())?;
+        let (id, ticket) = self.create(host, NewLobby { mode: MODE_LAUNCHER, setup: None, resume: None, ..new });
+        self.map.get_mut(&id).unwrap().setup = Some(setup);
+        Ok((id, ticket))
+    }
+
     /// (0.9.3) A lobby of the server's own, empty and without a host (auto.rs).
     pub fn create_auto(&mut self, new: NewLobby, key: &str) -> u64 {
         let (id, ticket) = self.create(auto::nobody(), new);
@@ -542,6 +598,10 @@ impl Lobbies {
             let full = if l.mode == MODE_LAUNCHER { l.members.len() as u32 >= MAX_PLAYERS } else { l.members.len() as u32 >= l.max_players };
             if full {
                 return Err("That lobby is full.".into());
+            }
+            // (0.9.9) a mission has no watchers: who joins has a place in it
+            if let Some(s) = l.setup.as_ref().filter(|s| s.campaign()) {
+                s.mission_takes(user.id)?;
             }
             // (0.9.3) a lobby of the server's: one game version in it, the first player's; not one its players voted out
             if l.auto.is_some() {
@@ -657,6 +717,11 @@ impl Lobbies {
         let l = self.open_setup(id, user_id)?;
         if l.host != user_id {
             return Err("Only the host changes that.".into());
+        }
+        // (0.9.9, TODO 300) a lobby the server made has no cheats: the 1v1 queue's is rated, and nobody hosts one that
+        // starts by itself
+        if (l.queue || l.auto.is_some()) && op.pointer("/options/CheatsEnabled").map_or(false, |v| v.as_str() != Some("false") && !v.is_null()) {
+            return Err("This lobby can't have cheats.".into());
         }
         l.setup.as_mut().unwrap().host_change(op)?;
         l.unready_all();
@@ -1078,7 +1143,7 @@ impl Lobbies {
     /// (0.5.0) `user` back into the battle under way in lobby `id`, which they were in when it began: a member again
     /// with a new relay ticket (the same one when they are still a member), and every member told ("rejoin"), whose
     /// launchers then connect their games to them. Ok: (the ticket, the game's id). Err: why not.
-    pub fn rejoin(&mut self, id: u64, user: User, version: &str, relay_proto: u64) -> Result<([u8; 16], String), String> {
+    pub fn rejoin(&mut self, id: u64, user: User, version: &str, relay_proto: u64, launcher: &str) -> Result<([u8; 16], String), String> {
         let Some(l) = self.map.get(&id) else { return Err("That battle has ended.".into()) };
         if l.closed || !l.in_game {
             return Err("That battle isn't under way any more.".into());
@@ -1089,6 +1154,13 @@ impl Lobbies {
         // (0.9.0) a game whose traffic is sealed can be rejoined only by a launcher that speaks the sealed format
         if l.game_relay.as_ref().map_or(false, |g| g.sealed) && relay_proto < remote::PROTO {
             return Err("This battle's traffic is sealed, which your launcher is too old for: update your launcher (the Continue button), then come back.".into());
+        }
+        // (0.9.9) and one with cheats only by a launcher that tells its game so
+        if l.setup.as_ref().map_or(false, |s| s.cheats()) && !knows_cheats(launcher) {
+            return Err("This battle has cheats on, which your launcher is too old for: update your launcher (the Continue button), then come back.".into());
+        }
+        if l.campaign() && !mission::knows(launcher) {
+            return Err(mission::OLD_LAUNCHER.into());
         }
         let game = l.game.clone();
         let ticket = match l.member(user.id) {
@@ -1118,6 +1190,113 @@ impl Lobbies {
     /// (0.5.0) Whether `user_id` was in the battle `game` (under way, or just ended) when it began.
     pub fn was_in_game(&self, game: &str, user_id: i64) -> bool {
         self.map.values().any(|l| l.game == game && l.launch_members.iter().any(|u| u.id == user_id))
+    }
+}
+
+#[cfg(test)]
+mod cheats_tests {
+    use super::*;
+
+    fn user(id: i64) -> User {
+        User { id, name: format!("P{}", id) }
+    }
+
+    fn lobby(ls: &mut Lobbies, setup: Option<Value>, resume: Option<Value>) -> u64 {
+        ls.create(user(1), NewLobby { name: "t".into(), map: "SCMP_009".into(), locked: false, max_players: 2, version: "ui-110".into(), mode: MODE_LAUNCHER, setup, faction: 1, resume }).0
+    }
+
+    fn on(v: &str) -> Value {
+        json!({ "options": { "CheatsEnabled": v } })
+    }
+
+    fn problems(ls: &Lobbies, id: u64) -> String {
+        ls.map[&id].launch_problems().join(" ")
+    }
+
+    #[test]
+    fn versions() {
+        for (v, knows) in [("0.23.22", true), ("0.23.23", true), ("0.24.0", true), ("1.0.0", true), ("0.23.21", false), ("0.9.99", false), ("", false), ("?", false), ("0.23", false), ("0.23.22.1", false), ("0.23.x", false)] {
+            assert_eq!(knows_cheats(v), knows, "{}", v);
+        }
+    }
+
+    #[test]
+    fn the_host_switches_cheats_on_for_all_to_see() {
+        let mut ls = Lobbies::default();
+        // (a host's setup that has them already begins without them all the same)
+        let id = lobby(&mut ls, Some(json!({ "options": { "CheatsEnabled": "true", "UnitCap": "500" }, "slots": [{ "kind": "human" }, { "kind": "open" }] })), None);
+        assert_eq!(ls.map[&id].setup.as_ref().unwrap().options.get("UnitCap"), Some(&json!("500")));
+        assert_eq!((ls.map[&id].summary()["cheats"].clone(), ls.map[&id].detail()["cheats"].clone()), (json!(false), json!(false)));
+        ls.join(id, user(2), MODE_LAUNCHER, "ui-110", 1).unwrap();
+        ls.member_change(id, 2, &json!({ "ready": true })).unwrap();
+        assert_eq!(problems(&ls, id), "", "no cheats: no launcher is too old");
+        assert!(ls.host_change(id, 2, &on("true")).is_err(), "a member may not");
+        assert!(ls.member_change(id, 2, &on("true")).is_err() && !ls.map[&id].setup.as_ref().unwrap().cheats());
+        assert!(ls.map[&id].member(2).unwrap().ready);
+
+        ls.host_change(id, 1, &on("true")).unwrap();
+        for v in [ls.map[&id].summary(), ls.map[&id].detail(), ls.map[&id].view()] {
+            assert_eq!(v["cheats"], json!(true));
+        }
+        assert!(!ls.map[&id].member(2).unwrap().ready, "everyone un-Ready");
+        ls.member_change(id, 2, &json!({ "ready": true })).unwrap();
+        // both launchers unknown, then one of them old, then none
+        assert!(ls.map[&id].detail()["members"].as_array().unwrap().iter().all(|m| m["cheats_old"] == json!(true)));
+        let said = problems(&ls, id);
+        assert!(said.contains("P1's launcher is of an unknown version") && said.contains("P2's launcher is of an unknown version"), "{}", said);
+        ls.member_change(id, 1, &json!({ "stats": { "launcher": "0.23.22" } })).unwrap();
+        ls.member_change(id, 2, &json!({ "stats": { "launcher": "0.23.21" } })).unwrap();
+        assert_eq!(problems(&ls, id), "Cheats are on, and P2's launcher is 0.23.21: it needs 0.23.22 or newer.");
+        let rev = ls.map[&id].setup.as_ref().unwrap().rev;
+        assert!(ls.launch(id, 1, rev).is_err());
+        ls.member_change(id, 2, &json!({ "stats": { "launcher": "0.23.22" } })).unwrap();
+        assert_eq!(problems(&ls, id), "");
+        assert!(ls.map[&id].detail()["members"].as_array().unwrap().iter().all(|m| m["cheats_old"].is_null()));
+
+        // off again: un-Ready again
+        ls.host_change(id, 1, &on("false")).unwrap();
+        assert!(!ls.map[&id].member(2).unwrap().ready && ls.map[&id].detail()["cheats"] == json!(false));
+
+        // launched with them: nothing changes any more, and a player comes back only with a launcher that knows them
+        ls.host_change(id, 1, &on("true")).unwrap();
+        ls.member_change(id, 2, &json!({ "ready": true })).unwrap();
+        let rev = ls.map[&id].setup.as_ref().unwrap().rev;
+        ls.launch(id, 1, rev).unwrap();
+        assert!(ls.host_change(id, 1, &on("false")).is_err());
+        ls.launched(id);
+        ls.leave(id, 2);
+        assert!(ls.rejoin(id, user(2), "ui-110", 1, "").unwrap_err().contains("cheats"));
+        assert!(ls.rejoin(id, user(2), "ui-110", 1, "0.23.21").is_err());
+        assert!(ls.rejoin(id, user(2), "ui-110", 1, "0.23.22").is_ok());
+    }
+
+    #[test]
+    fn not_in_a_lobby_the_server_made() {
+        let mut ls = Lobbies::default();
+        let id = lobby(&mut ls, None, None);
+        ls.map.get_mut(&id).unwrap().queue = true;
+        assert!(ls.host_change(id, 1, &on("true")).is_err(), "the 1v1 queue's");
+        assert!(ls.host_change(id, 1, &on("false")).is_ok());
+        ls.map.get_mut(&id).unwrap().queue = false;
+        ls.map.get_mut(&id).unwrap().auto = Some(Auto::default());
+        assert!(ls.host_change(id, 1, &on("true")).is_err(), "one that starts by itself, even for who has its host's part");
+        // ... whose own list cannot ask for them either
+        let auto = ls.create_auto(NewLobby { name: "a".into(), map: "SCMP_009".into(), locked: false, max_players: 2, version: String::new(), mode: MODE_LAUNCHER, setup: Some(on("true")), faction: 0, resume: None }, "a");
+        assert!(!ls.map[&auto].setup.as_ref().unwrap().cheats());
+    }
+
+    // A saved game that was played with cheats goes on with them, and its lobby says so; the host cannot change that
+    #[test]
+    fn a_resumed_game_keeps_its_own() {
+        let mut ls = Lobbies::default();
+        let save = |c: &str| json!({ "map": "SCMP_009", "options": { "CheatsEnabled": c }, "seats": [{ "spot": 1, "kind": "player", "user": 1, "name": "P1" }, { "spot": 2, "kind": "ai", "ai": "rush" }] });
+        let id = lobby(&mut ls, None, Some(save("true")));
+        assert_eq!(ls.map[&id].summary()["cheats"], json!(true));
+        assert!(ls.host_change(id, 1, &on("false")).is_err());
+        assert!(problems(&ls, id).contains("P1's launcher"), "an old launcher is named here too");
+        let id = lobby(&mut ls, None, Some(save("false")));
+        assert_eq!(ls.map[&id].summary()["cheats"], json!(false));
+        assert!(ls.host_change(id, 1, &on("true")).is_err());
     }
 }
 

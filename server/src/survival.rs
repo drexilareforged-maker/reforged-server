@@ -30,6 +30,14 @@
 //   POST /api/v1/survival/admin/verify                      admins only: {run, outcome: played|failed|reset, ...} (see verify)
 //   The boards still show unchecked runs (old launchers' scores are never lost), each with "verified": false; a rejected run is
 //   on no board. GET board takes verified=1 for the checked runs only.
+// The wave tables (2026-12-30, game build ui-110): the mode has two, 1 = the waves as they were to ui-109, 2 = the running clock. A board never
+//   mixes them. A week has one table for ever (rsurv_weeks.tbl, written when the week's seed is made): 2 from the week in the setting
+//   `rsurv_table2_from` on (`sc64-server survival-table2 next|WEEK|off`; unset: never, and then every answer is as it was before tables).
+//   GET seed: + table, table_from, and in a week of table 2 min_build. GET board: + table; scope=all takes table=1|2 (default: this week's).
+//   GET me: + table, best_all_old in a week of table 2. POST results takes table=N (missing: 1); it and the replay's own option must be the week's.
+//   A launcher that knows tables says `tables=2` when it asks for the seed or the board. One that does not is told to update in a week of
+//   table 2 (NEED_UPDATE), so that nobody plays a long run that cannot be counted.
+//   On table 2 every round comes at the same second for everyone: more rounds, then MORE seconds, then more score.
 // Limits: results 20 an hour and 100 a day for an account, 60 an hour for an address; reads 60 a minute for an
 // account. (429). The replays of the TOP of every week's board and of the all-time board are not let go by the vault's
 // pruning (safety.rs prune_replays); the others age out like any replay.
@@ -75,6 +83,13 @@ pub fn week_of(t: i64) -> i64 {
 pub fn week_start(week: i64) -> i64 {
     week * WEEK + SHIFT
 }
+
+/// The wave tables this server knows, the game build the second needs, and what a launcher that knows only the first is told
+pub const TABLE_NEW: i64 = 2;
+pub const TABLE_NEW_BUILD: i64 = 110;
+pub const NEED_UPDATE: &str = "This week's Ranked is played on new waves. Update the launcher and the game first (game build ui-110 or later).";
+pub const OTHER_WAVES: &str = "That run was played on other waves than this week's.";
+const TABLE2_FROM: &str = "rsurv_table2_from";
 
 pub fn routes(r: Router<Arc<App>>) -> Router<Arc<App>> {
     r.route("/api/v1/survival/seed", get(seed))
@@ -122,14 +137,15 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             created INTEGER NOT NULL,
             keep INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS rsurv_settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS rsurv_runs_user ON rsurv_runs (user_id, week);
         CREATE INDEX IF NOT EXISTS rsurv_runs_week ON rsurv_runs (week, rounds DESC);",
     )
     .map_err(|e| format!("cannot set up the survival tables: {}", e))?;
     // (0.8.4) the replay check: what the checker found (see "the check" below). Every run made before this has status 0 = not
     // checked yet; none is lost or changed.
-    let has = |col: &str| -> bool {
-        conn.prepare("PRAGMA table_info(rsurv_runs)")
+    let has = |table: &str, col: &str| -> bool {
+        conn.prepare(&format!("PRAGMA table_info({})", table))
             .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(1)).map(|i| i.filter_map(Result::ok).collect::<Vec<String>>()))
             .map(|names| names.iter().any(|n| n.eq_ignore_ascii_case(col)))
             .unwrap_or(false)
@@ -143,8 +159,14 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         ("check_note", "TEXT NOT NULL DEFAULT ''"),
         ("check_engine", "TEXT NOT NULL DEFAULT ''"),
     ] {
-        if !has(col) {
+        if !has("rsurv_runs", col) {
             conn.execute_batch(&format!("ALTER TABLE rsurv_runs ADD COLUMN {} {}", col, decl)).map_err(|e| format!("cannot add rsurv_runs.{}: {}", col, e))?;
+        }
+    }
+    // (the wave tables: every week and every run from before is of table 1)
+    for table in ["rsurv_weeks", "rsurv_runs"] {
+        if !has(table, "tbl") {
+            conn.execute_batch(&format!("ALTER TABLE {} ADD COLUMN tbl INTEGER NOT NULL DEFAULT 1", table)).map_err(|e| format!("cannot add {}.tbl: {}", table, e))?;
         }
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS rsurv_runs_status ON rsurv_runs (status, keep);").map_err(|e| format!("cannot index rsurv_runs.status: {}", e))
@@ -174,7 +196,7 @@ impl Limits {
     }
 }
 
-fn too_many(what: &str) -> ApiError {
+pub(crate) fn too_many(what: &str) -> ApiError {
     ApiError(StatusCode::TOO_MANY_REQUESTS, format!("That's the limit of {} for now: try again later.", what))
 }
 
@@ -195,8 +217,56 @@ pub fn week_seed(conn: &Connection, week: i64) -> i64 {
         return s;
     }
     let seed = rand::thread_rng().gen_range(1_000_000i64..16_000_000);
-    let _ = conn.execute("INSERT OR IGNORE INTO rsurv_weeks (week, seed, created) VALUES (?1, ?2, ?3)", params![week, seed, now()]);
+    let tbl = if table2_from(conn).is_some_and(|from| week >= from) { TABLE_NEW } else { 1 };
+    let _ = conn.execute("INSERT OR IGNORE INTO rsurv_weeks (week, seed, created, tbl) VALUES (?1, ?2, ?3, ?4)", params![week, seed, now(), tbl]);
     read().unwrap_or(seed)
+}
+
+/// The first week of table 2, if one is set
+pub fn table2_from(conn: &Connection) -> Option<i64> {
+    conn.query_row("SELECT value FROM rsurv_settings WHERE key = ?1", params![TABLE2_FROM], |r| r.get(0)).optional().ok().flatten()
+}
+
+/// Sets it (None: never). A week that has its seed keeps its table, so the first one must be a week to come at time `t`.
+pub fn set_table2_from(conn: &Connection, from: Option<i64>, t: i64) -> Result<(), String> {
+    match from {
+        Some(w) if w <= week_of(t) => return Err(format!("week {} has begun already: a week never changes its waves (the next one is {})", w, week_of(t) + 1)),
+        Some(w) => conn.execute("INSERT INTO rsurv_settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![TABLE2_FROM, w]),
+        None => conn.execute("DELETE FROM rsurv_settings WHERE key = ?1", params![TABLE2_FROM]),
+    }
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// The wave table a week is played on (its row is made if it has none)
+pub fn week_table(conn: &Connection, week: i64) -> i64 {
+    week_seed(conn, week);
+    conn.query_row("SELECT tbl FROM rsurv_weeks WHERE week = ?1", params![week], |r| r.get(0)).unwrap_or(1)
+}
+
+/// (the admin command) The first week of table 2 set by a word: next, off, or a week's number. The state after it, or without a word:
+/// (this week, its table, the first week of table 2)
+impl crate::db::Db {
+    pub fn survival_table2(&self, word: Option<&str>, t: i64) -> Result<(i64, i64, Option<i64>), String> {
+        let this = week_of(t);
+        match word {
+            None => {}
+            Some("off") => set_table2_from(&self.conn, None, t)?,
+            Some("next") => set_table2_from(&self.conn, Some(this + 1), t)?,
+            Some(w) => set_table2_from(&self.conn, Some(w.parse().map_err(|_| format!("next, off or a week's number, not {}", w))?), t)?,
+        }
+        Ok((this, week_table(&self.conn, this), table2_from(&self.conn)))
+    }
+}
+
+/// Are the tables spoken of at all? (Not while there is only the first and no week is set for the second.)
+fn tables_told(conn: &Connection, this_table: i64) -> bool {
+    this_table != 1 || table2_from(conn).is_some()
+}
+
+/// Does the asking launcher know the wave tables up to `table`?
+fn knows(q: &HashMap<String, String>, table: i64) -> bool {
+    table <= q.get("tables").and_then(|t| t.trim().parse().ok()).unwrap_or(1)
 }
 
 /// The week a seed counts for at time `t`: this week's own, or (for the first GRACE seconds of a week) the week before's
@@ -211,20 +281,31 @@ pub fn week_for_seed(conn: &Connection, t: i64, seed: i64) -> Option<i64> {
     }
 }
 
-async fn seed(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
+async fn seed(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Res {
     let user = auth(&app, &headers)?;
     read_limit(&app, user.id)?;
     let t = now();
     let week = week_of(t);
     let db = app.db.lock().unwrap();
-    let seed = week_seed(&db.conn, week);
-    Ok(Json(json!({ "week": week, "seed": seed, "starts": week_start(week), "ends": week_start(week + 1), "now": t,
-                    "previous_open": t < week_start(week) + GRACE })))
+    let (seed, table) = (week_seed(&db.conn, week), week_table(&db.conn, week));
+    if !knows(&q, table) {
+        return Err(bad(NEED_UPDATE));
+    }
+    let mut out = json!({ "week": week, "seed": seed, "starts": week_start(week), "ends": week_start(week + 1), "now": t,
+                          "previous_open": t < week_start(week) + GRACE });
+    if tables_told(&db.conn, table) {
+        out["table"] = json!(table);
+        out["table_from"] = json!(table2_from(&db.conn));
+        if table == TABLE_NEW {
+            out["min_build"] = json!(TABLE_NEW_BUILD);
+        }
+    }
+    Ok(Json(out))
 }
 
 // --- a result ---
 
-fn num(q: &HashMap<String, String>, k: &str, max: i64) -> Result<i64, ApiError> {
+pub(crate) fn num(q: &HashMap<String, String>, k: &str, max: i64) -> Result<i64, ApiError> {
     let v = q.get(k).and_then(|s| s.trim().parse::<i64>().ok()).ok_or_else(|| bad(format!("{} is a whole number.", k)))?;
     if !(0..=max).contains(&v) {
         return Err(bad(format!("{} is out of range.", k)));
@@ -233,7 +314,7 @@ fn num(q: &HashMap<String, String>, k: &str, max: i64) -> Result<i64, ApiError> 
 }
 
 /// A game option as text (a lobby option is text; a number too): "1234567"
-fn option_text(v: Option<&Value>) -> String {
+pub(crate) fn option_text(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.trim().to_string(),
         Some(Value::Number(n)) => match n.as_f64() {
@@ -245,9 +326,32 @@ fn option_text(v: Option<&Value>) -> String {
     }
 }
 
-/// Is this replay the run it is sent for: a Reforged Survival game, the mode on, Ranked, on this seed, no cheats, no sim mods, with
+/// Does a replay's header name a sim mod? (One can make a run worthless: units that cannot die, free mass. The header's mods are the game's sim
+/// mods; one that says it is UI-only changes nothing in the game and may stay. A header that does not say counts as a sim mod.)
+/// `own`: the uid of a mod that belongs to the game itself ("": none).
+pub(crate) fn sim_mods(mods: &Value, own: &str) -> bool {
+    let is_own = |m: &Value| !own.is_empty() && m.get("uid").and_then(Value::as_str).is_some_and(|u| u.eq_ignore_ascii_case(own));
+    let is_sim_mod = |m: &Value| m.get("ui_only").and_then(Value::as_bool) != Some(true) && !is_own(m);
+    match mods {
+        Value::Object(m) => m.values().any(is_sim_mod),
+        Value::Array(a) => a.iter().any(is_sim_mod),
+        _ => false,
+    }
+}
+
+/// The shortest time in which `rounds` rounds can be survived. Table 1: the build phases alone, 4 minutes in round 1 and 75 seconds in every later
+/// one. Table 2: a round counts at the earliest while its own wave lives, and two waves are never less than 100 seconds apart in Ranked.
+pub fn least_seconds(table: i64, rounds: i64) -> i64 {
+    if rounds < 1 {
+        0
+    } else {
+        240 + (if table == TABLE_NEW { 100 } else { 75 }) * (rounds - 1)
+    }
+}
+
+/// Is this replay the run it is sent for: a Reforged Survival game, the mode on, Ranked, on this seed and wave table, no cheats, no sim mods, with
 /// the claimed time inside it. Ok: (the map's folder, its beats). Err: why not, for the player.
-pub fn check_replay(body: &[u8], seed: i64, seconds: i64) -> Result<(String, i64), String> {
+pub fn check_replay(body: &[u8], seed: i64, seconds: i64, table: i64) -> Result<(String, i64), String> {
     let h = sc64_replay::header(body).map_err(|_| "That isn't a Forged Alliance replay.".to_string())?;
     let folder = sc64_replay::map_folder(&h.map);
     if !folder.to_ascii_lowercase().starts_with("reforged_survival") {
@@ -264,18 +368,15 @@ pub fn check_replay(body: &[u8], seed: i64, seconds: i64) -> Result<(String, i64
     if option_text(opts.get("ReforgedRSurvivalSeed")) != seed.to_string() {
         return Err("That replay's game wasn't played on the week's seed.".into());
     }
+    // (a game that does not say is on table 1: a launcher or a game build that knows no other)
+    let played = option_text(opts.get("ReforgedRSurvivalTable"));
+    if (if played.is_empty() { "1" } else { played.as_str() }) != table.to_string() {
+        return Err(OTHER_WAVES.into());
+    }
     if h.cheats || option_text(opts.get("CheatsEnabled")) == "true" {
         return Err("That replay's game had cheats on.".into());
     }
-    // (a sim mod can make a run worthless: units that cannot die, free mass. The header's mods are the game's sim mods; one that
-    // says it is UI-only changes nothing in the game and may stay. A header that does not say counts as a sim mod.)
-    let is_sim_mod = |m: &Value| m.get("ui_only").and_then(Value::as_bool) != Some(true);
-    let sim_mods = match &h.mods {
-        Value::Object(m) => m.values().any(is_sim_mod),
-        Value::Array(a) => a.iter().any(is_sim_mod),
-        _ => false,
-    };
-    if sim_mods {
+    if sim_mods(&h.mods, "") {
         return Err("That replay's game had mods on.".into());
     }
     // (the mode's test options shorten the times or start late: never in a counted run)
@@ -336,15 +437,23 @@ async fn submit(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Sock
     let (seed, rounds, seconds, score) = (num(&q, "seed", i64::MAX / 2)?, num(&q, "rounds", MAX_ROUNDS)?, num(&q, "seconds", MAX_SECONDS)?, num(&q, "score", MAX_SCORE)?);
     let build = crate::api::clean(q.get("build").map(String::as_str).unwrap_or(""), 40);
     // (which week's seed it is: this week's, or the one before's in the first hours of a week)
-    let week = week_for_seed(&app.db.lock().unwrap().conn, t, seed).ok_or_else(|| bad("That isn't this week's seed."))?;
+    let (week, table) = {
+        let db = app.db.lock().unwrap();
+        let week = week_for_seed(&db.conn, t, seed).ok_or_else(|| bad("That isn't this week's seed."))?;
+        (week, week_table(&db.conn, week))
+    };
+    // (the wave table the run says: none is a launcher that knows only the first)
+    let said = if q.contains_key("table") { num(&q, "table", 99)? } else { 1 };
+    if said != table {
+        return Err(bad(if q.contains_key("table") { OTHER_WAVES } else { NEED_UPDATE }));
+    }
     if body.len() > crate::api::MAX_REPLAY {
         return Err(bad("That replay is too large."));
     }
-    // (the build phases alone: 4 minutes in round 1, 75 seconds in every later round)
-    if rounds > 0 && seconds < 240 + 75 * (rounds - 1) {
+    if seconds < least_seconds(table, rounds) {
         return Err(bad("That's less time than that many rounds take."));
     }
-    let (map, _beats) = check_replay(&body, seed, seconds).map_err(bad)?;
+    let (map, _beats) = check_replay(&body, seed, seconds, table).map_err(bad)?;
     if app.db.lock().unwrap().replays_today(user.id) >= crate::api::REPLAYS_PER_DAY {
         return Err(too_many("replays a day"));
     }
@@ -377,14 +486,14 @@ async fn submit(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Sock
     let db = app.db.lock().unwrap();
     db.conn
         .execute(
-            "INSERT INTO rsurv_runs (user_id, week, rounds, seconds, score, mode, seed, build, replay_id, created) VALUES (?1, ?2, ?3, ?4, ?5, 'ranked', ?6, ?7, ?8, ?9)",
-            params![user.id, week, rounds, seconds, score, seed, build, replay_id, t],
+            "INSERT INTO rsurv_runs (user_id, week, rounds, seconds, score, mode, seed, build, replay_id, created, tbl) VALUES (?1, ?2, ?3, ?4, ?5, 'ranked', ?6, ?7, ?8, ?9, ?10)",
+            params![user.id, week, rounds, seconds, score, seed, build, replay_id, t, table],
         )
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let run = db.conn.last_insert_rowid();
     refresh_keep(&db.conn, TOP);
-    let (_, week_mine, _) = board_of(&db.conn, week, 1, Some(user.id));
-    let (_, all_mine, _) = board_of(&db.conn, -1, 1, Some(user.id));
+    let (_, week_mine, _) = board_of(&db.conn, Board::Week(week), 1, Some(user.id));
+    let (_, all_mine, _) = board_of(&db.conn, Board::All(table), 1, Some(user.id));
     let rank = |e: &Option<Entry>| e.as_ref().map(|e| e.rank);
     println!("sc64-server: {} sent a Reforged Survival run: {} rounds, {} s (week {})", user.name, rounds, seconds, week);
     Ok(Json(json!({
@@ -419,24 +528,36 @@ impl Entry {
     }
 }
 
-/// The order of runs, written with the table's name or alias in front of each column
-fn order(t: &str) -> String {
-    format!("{t}.rounds DESC, {t}.seconds ASC, {t}.score DESC, {t}.id ASC", t = t)
+/// Which board: a week's (all its runs are of the week's wave table), or the all-time one of a wave table
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Board {
+    Week(i64),
+    All(i64),
 }
 
-/// The board of a week (week < 0: all time): each player's best run, ranked. (the first `limit` entries, the caller's own
+/// The order of runs, written with the table's name or alias in front of each column (the time: the shorter first on wave table 1, the longer
+/// first on table 2, where the rounds come by the clock and more time is a longer life; runs of two tables are never compared)
+fn order(t: &str) -> String {
+    format!("{t}.rounds DESC, CASE WHEN {t}.tbl = 2 THEN -{t}.seconds ELSE {t}.seconds END ASC, {t}.score DESC, {t}.id ASC", t = t)
+}
+
+/// A board: each player's best run, ranked. (the first `limit` entries, the caller's own
 /// entry wherever it is, and how many players are on the board)
-pub fn board_of(conn: &Connection, week: i64, limit: i64, me: Option<i64>) -> (Vec<Entry>, Option<Entry>, i64) {
-    board_of_checked(conn, week, limit, me, false)
+pub fn board_of(conn: &Connection, which: Board, limit: i64, me: Option<i64>) -> (Vec<Entry>, Option<Entry>, i64) {
+    board_of_checked(conn, which, limit, me, false)
 }
 
 /// The same; `verified_only`: only the runs the replay check proved. A rejected run is on no board (its player's best is then
 /// their best of the others).
-pub fn board_of_checked(conn: &Connection, week: i64, limit: i64, me: Option<i64>, verified_only: bool) -> (Vec<Entry>, Option<Entry>, i64) {
+pub fn board_of_checked(conn: &Connection, which: Board, limit: i64, me: Option<i64>, verified_only: bool) -> (Vec<Entry>, Option<Entry>, i64) {
+    let (of, key) = match which {
+        Board::Week(week) => ("r.week = ?1", week),
+        Board::All(table) => ("r.tbl = ?1", table),
+    };
     let only = if verified_only { format!("r.status = {}", VERIFIED) } else { format!("r.status <> {}", REJECTED) };
     let sql = format!(
         "WITH best AS (
-            SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY {r}) AS n FROM rsurv_runs r WHERE (?1 < 0 OR r.week = ?1) AND {only}),
+            SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY {r}) AS n FROM rsurv_runs r WHERE {of} AND {only}),
          ranked AS (
             SELECT b.id, b.user_id, u.name, b.rounds, b.seconds, b.score, b.build, b.created, b.week, b.keep, b.status,
                    ROW_NUMBER() OVER (ORDER BY {b}) AS rank
@@ -444,6 +565,7 @@ pub fn board_of_checked(conn: &Connection, week: i64, limit: i64, me: Option<i64
          SELECT rank, id, user_id, name, rounds, seconds, score, build, created, week, keep, status FROM ranked",
         r = order("r"),
         b = order("b"),
+        of = of,
         only = only
     );
     let row = |r: &rusqlite::Row| -> rusqlite::Result<Entry> {
@@ -454,13 +576,13 @@ pub fn board_of_checked(conn: &Connection, week: i64, limit: i64, me: Option<i64
     };
     let top: Vec<Entry> = conn
         .prepare(&format!("{} ORDER BY rank LIMIT ?2", sql))
-        .and_then(|mut st| st.query_map(params![week, limit], row).map(|rows| rows.filter_map(Result::ok).collect()))
+        .and_then(|mut st| st.query_map(params![key, limit], row).map(|rows| rows.filter_map(Result::ok).collect()))
         .unwrap_or_default();
-    let mine = me.and_then(|u| conn.query_row(&format!("{} WHERE user_id = ?2", sql), params![week, u], row).optional().ok().flatten());
+    let mine = me.and_then(|u| conn.query_row(&format!("{} WHERE user_id = ?2", sql), params![key, u], row).optional().ok().flatten());
     let total = conn
         .query_row(
-            &format!("SELECT COUNT(*) FROM (SELECT r.user_id FROM rsurv_runs r JOIN users u ON u.id = r.user_id WHERE (?1 < 0 OR r.week = ?1) AND u.banned = 0 AND {} GROUP BY r.user_id)", only),
-            params![week],
+            &format!("SELECT COUNT(*) FROM (SELECT r.user_id FROM rsurv_runs r JOIN users u ON u.id = r.user_id WHERE {} AND u.banned = 0 AND {} GROUP BY r.user_id)", of, only),
+            params![key],
             |r| r.get(0),
         )
         .unwrap_or(0);
@@ -468,7 +590,7 @@ pub fn board_of_checked(conn: &Connection, week: i64, limit: i64, me: Option<i64
 }
 
 /// Marks the runs whose replays are kept for good: the best run of each of the first `top` players of every week's board
-/// and of the all-time board
+/// and of the all-time board of each wave table
 pub fn refresh_keep(conn: &Connection, top: i64) {
     let (r, b) = (order("r"), order("b"));
     let _ = conn.execute("UPDATE rsurv_runs SET keep = 0 WHERE keep <> 0", []);
@@ -476,8 +598,8 @@ pub fn refresh_keep(conn: &Connection, top: i64) {
         &format!(
             "UPDATE rsurv_runs SET keep = 1 WHERE id IN (
                 SELECT id FROM (
-                    SELECT b.id, ROW_NUMBER() OVER (ORDER BY {b}) AS rank
-                    FROM (SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY {r}) AS n
+                    SELECT b.id, ROW_NUMBER() OVER (PARTITION BY b.tbl ORDER BY {b}) AS rank
+                    FROM (SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.user_id, r.tbl ORDER BY {r}) AS n
                           FROM rsurv_runs r JOIN users u ON u.id = r.user_id WHERE u.banned = 0 AND r.status <> 2) b WHERE b.n = 1) WHERE rank <= ?1)
              OR id IN (
                 SELECT id FROM (
@@ -497,22 +619,38 @@ async fn board(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<
     let this = week_of(now());
     let scope = q.get("scope").map(String::as_str).unwrap_or("week");
     let week = match scope {
-        "all" => -1,
-        "week" => match q.get("week") {
+        "all" => None,
+        "week" => Some(match q.get("week") {
             Some(w) => w.trim().parse::<i64>().ok().filter(|w| (0..=this).contains(w)).ok_or_else(|| bad("That isn't a week."))?,
             None => this,
-        },
+        }),
         _ => return Err(bad("scope is week or all.")),
     };
     let limit = q.get("limit").and_then(|l| l.parse::<i64>().ok()).unwrap_or(TOP).clamp(1, TOP);
     let db = app.db.lock().unwrap();
     let only_checked = q.get("verified").map(|v| v == "1").unwrap_or(false);
-    let (top, mine, total) = board_of_checked(&db.conn, week, limit, Some(user.id), only_checked);
-    let seed = if week >= 0 { Some(week_seed(&db.conn, week)).filter(|_| week <= this) } else { None };
-    Ok(Json(json!({
-        "scope": if week < 0 { "all" } else { "week" }, "week": if week < 0 { Value::Null } else { json!(week) }, "seed": seed,
+    let this_table = week_table(&db.conn, this);
+    let table = match week {
+        Some(w) => week_table(&db.conn, w),
+        None => match q.get("table") {
+            Some(t) => t.trim().parse::<i64>().ok().filter(|t| (1..=TABLE_NEW).contains(t)).ok_or_else(|| bad("That isn't a wave table."))?,
+            // (one that knows only the first is shown the first)
+            None => if knows(&q, this_table) { this_table } else { 1 },
+        },
+    };
+    // (a launcher that cannot play this week is told so where it shows this week's board)
+    if week == Some(this) && !knows(&q, table) {
+        return Err(bad(NEED_UPDATE));
+    }
+    let (top, mine, total) = board_of_checked(&db.conn, week.map(Board::Week).unwrap_or(Board::All(table)), limit, Some(user.id), only_checked);
+    let mut out = json!({
+        "scope": if week.is_none() { "all" } else { "week" }, "week": week, "seed": week.map(|w| week_seed(&db.conn, w)),
         "total": total, "entries": top.iter().map(Entry::json).collect::<Vec<_>>(), "mine": mine.as_ref().map(Entry::json),
-    })))
+    });
+    if tables_told(&db.conn, this_table) {
+        out["table"] = json!(table);
+    }
+    Ok(Json(out))
 }
 
 async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
@@ -520,8 +658,9 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
     read_limit(&app, user.id)?;
     let week = week_of(now());
     let db = app.db.lock().unwrap();
-    let (_, best_week, _) = board_of(&db.conn, week, 1, Some(user.id));
-    let (_, best_all, _) = board_of(&db.conn, -1, 1, Some(user.id));
+    let table = week_table(&db.conn, week);
+    let (_, best_week, _) = board_of(&db.conn, Board::Week(week), 1, Some(user.id));
+    let (_, best_all, _) = board_of(&db.conn, Board::All(table), 1, Some(user.id));
     let recent: Vec<Value> = db
         .conn
         .prepare("SELECT id, week, rounds, seconds, score, build, created, keep, status, check_note FROM rsurv_runs WHERE user_id = ?1 ORDER BY id DESC LIMIT 20")
@@ -534,9 +673,16 @@ async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Res {
             .map(|rows| rows.filter_map(Result::ok).collect())
         })
         .unwrap_or_default();
-    Ok(Json(json!({
+    let mut out = json!({
         "name": user.name, "week": week, "best_week": best_week.as_ref().map(Entry::json), "best_all": best_all.as_ref().map(Entry::json), "recent": recent,
-    })))
+    });
+    if tables_told(&db.conn, table) {
+        out["table"] = json!(table);
+        if table != 1 {
+            out["best_all_old"] = json!(board_of(&db.conn, Board::All(1), 1, Some(user.id)).1.as_ref().map(Entry::json));
+        }
+    }
+    Ok(Json(out))
 }
 
 async fn run_replay(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<i64>) -> Result<Response, ApiError> {
@@ -569,6 +715,7 @@ pub struct Claim {
     pub seconds: i64,
     pub score: i64,
     pub seed: i64,
+    pub table: i64,
     pub build: String,
 }
 
@@ -579,6 +726,8 @@ pub struct Facts {
     /// the seed and the mode the replay's own game ran on
     pub seed: i64,
     pub mode: String,
+    /// the wave table the replay's game ran on (None: a checker that does not say)
+    pub table: Option<i64>,
     /// rounds cleared by the end of the replay
     pub rounds: i64,
     /// the score at the end of the replay
@@ -598,7 +747,7 @@ pub struct Facts {
 const SLACK: i64 = 3;
 
 /// The claim against what the replay shows. (status, why). A claim is refused when it is BETTER than the replay proves (more rounds, more
-/// score, less time than the rounds took, or another seed); one that is worse is let stand (nobody gains by it). A refusal
+/// score, a better time than the replay's, another seed or wave table); one that is worse is let stand (nobody gains by it). A refusal
 /// from a program of another game build than the run's, or from a play that was not the same twice, is not a verdict: the sim of
 /// another build may not play the replay as it was played, so the run waits for a person (UNCHECKABLE).
 pub fn judge(c: &Claim, f: &Facts) -> (i64, String) {
@@ -608,6 +757,9 @@ pub fn judge(c: &Claim, f: &Facts) -> (i64, String) {
     }
     if f.mode != "ranked" {
         why.push(format!("the replay's game was {}, not Ranked", f.mode));
+    }
+    if let Some(t) = f.table.filter(|t| *t != c.table) {
+        why.push(format!("the replay's game ran on wave table {}, the run says {}", t, c.table));
     }
     if c.rounds > f.rounds {
         why.push(format!("the run says {} rounds, the replay holds {}", c.rounds, f.rounds));
@@ -626,14 +778,21 @@ pub fn judge(c: &Claim, f: &Facts) -> (i64, String) {
                     Some(d) if c.rounds == f.rounds => d - 2,
                     _ => sec - SLACK,
                 };
-                if c.seconds < least {
+                // (on table 2 a longer life is the better one: the time may not be MORE than the replay's, below; less is let stand)
+                if c.table != TABLE_NEW && c.seconds < least {
                     why.push(format!("the run says {} seconds, the replay needs {}", c.seconds, least));
                 }
             }
         }
     }
+    if let Some(d) = f.dead_seconds.filter(|d| c.table == TABLE_NEW && c.seconds > d + 2) {
+        why.push(format!("the run says {} seconds, the commander died at {}", c.seconds, d));
+    }
     if c.seconds > f.replay_seconds + 5 {
         why.push(format!("the run says {} seconds, the replay is {} long", c.seconds, f.replay_seconds));
+    }
+    if f.table.is_none() && c.table != 1 {
+        return (UNCHECKABLE, "the checker does not say which waves the replay was played on: it needs the newer tools/survival_check.py".into());
     }
     if why.is_empty() {
         return (VERIFIED, format!("the replay shows {} rounds, score {}", f.rounds, f.score));
@@ -660,7 +819,7 @@ async fn admin_pending(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
     let want = if q.get("state").map(String::as_str) == Some("unchecked") { UNCHECKABLE } else { NOT_CHECKED };
     let db = app.db.lock().unwrap();
     let sql = format!(
-        "SELECT r.id, u.name, r.week, r.seed, r.rounds, r.seconds, r.score, r.build, r.created, r.keep, r.replay_id
+        "SELECT r.id, u.name, r.week, r.seed, r.rounds, r.seconds, r.score, r.build, r.created, r.keep, r.replay_id, r.tbl
          FROM rsurv_runs r JOIN users u ON u.id = r.user_id
          WHERE r.status = {} AND u.banned = 0 AND r.replay_id IS NOT NULL {}
          ORDER BY r.keep DESC, r.rounds DESC, r.id ASC",
@@ -672,17 +831,21 @@ async fn admin_pending(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
         let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?,
-                r.get::<_, String>(7)?, r.get::<_, i64>(8)?, r.get::<_, i64>(9)?, r.get::<_, i64>(10)?,
+                r.get::<_, String>(7)?, r.get::<_, i64>(8)?, r.get::<_, i64>(9)?, r.get::<_, i64>(10)?, r.get::<_, i64>(11)?,
             ))
         });
-        for (id, name, week, seed, rounds, seconds, score, build, created, keep, replay) in rows.map(|i| i.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default() {
+        for (id, name, week, seed, rounds, seconds, score, build, created, keep, replay, table) in rows.map(|i| i.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default() {
             // (a replay already let go cannot be played: it is left out, and stays unchecked)
             let file = app.data.join("replays").join(format!("{}.SCFAReplay", replay));
             if !file.is_file() {
                 continue;
             }
-            runs.push(json!({ "run": id, "name": name, "week": week, "seed": seed, "rounds": rounds, "seconds": seconds, "score": score,
-                              "build": build, "created": created, "keep": keep != 0, "replay": replay }));
+            let mut run = json!({ "run": id, "name": name, "week": week, "seed": seed, "rounds": rounds, "seconds": seconds, "score": score,
+                              "build": build, "created": created, "keep": keep != 0, "replay": replay });
+            if table != 1 {
+                run["table"] = json!(table);
+            }
+            runs.push(run);
             if runs.len() as i64 >= limit {
                 break;
             }
@@ -695,7 +858,7 @@ async fn admin_pending(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
     })))
 }
 
-fn int_of(v: &Value, k: &str) -> Option<i64> {
+pub(crate) fn int_of(v: &Value, k: &str) -> Option<i64> {
     match v.get(k) {
         Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
         Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
@@ -714,6 +877,7 @@ fn facts_of(v: &Value) -> Result<Facts, String> {
     }
     Ok(Facts {
         seed: need("seed")?,
+        table: int_of(v, "table"),
         mode: v.get("mode").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase(),
         rounds: need("rounds")?,
         score: need("score")?,
@@ -734,15 +898,15 @@ async fn admin_verify(State(app): State<Arc<App>>, headers: HeaderMap, Json(body
     let row: Option<(i64, i64, i64, i64, i64, String, String, i64)> = db
         .conn
         .query_row(
-            "SELECT r.rounds, r.seconds, r.score, r.seed, r.week, r.build, u.name, r.status FROM rsurv_runs r JOIN users u ON u.id = r.user_id WHERE r.id = ?1",
+            "SELECT r.rounds, r.seconds, r.score, r.seed, r.week, r.build, u.name, r.tbl FROM rsurv_runs r JOIN users u ON u.id = r.user_id WHERE r.id = ?1",
             params![run],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((rounds, seconds, score, seed, week, build, name, _old)) = row else { return Err(ApiError(StatusCode::NOT_FOUND, "No such run.".into())) };
-    let claim = Claim { rounds, seconds, score, seed, build };
+    let Some((rounds, seconds, score, seed, week, build, name, table)) = row else { return Err(ApiError(StatusCode::NOT_FOUND, "No such run.".into())) };
+    let claim = Claim { rounds, seconds, score, seed, table, build };
     let (status, note, c_rounds, c_seconds, c_score) = match outcome {
         "played" => {
             let facts = facts_of(&body.get("facts").cloned().unwrap_or(Value::Null)).map_err(bad)?;
@@ -800,18 +964,18 @@ mod tests {
     }
 
     fn claim(rounds: i64, seconds: i64, score: i64) -> Claim {
-        Claim { rounds, seconds, score, seed: 4_242_424, build: "ui-83".into() }
+        Claim { rounds, seconds, score, seed: 4_242_424, table: 1, build: "ui-83".into() }
     }
 
     /// A replay that cleared round 1 at 309 s (score 1620) and died at 311 s
     fn facts_dead() -> Facts {
-        Facts { seed: 4_242_424, mode: "ranked".into(), rounds: 1, score: 1620, cleared: vec![(1, 309, 1620)], dead_seconds: Some(311), replay_seconds: 314, build: "ui-83".into(), stable: true }
+        Facts { seed: 4_242_424, mode: "ranked".into(), table: None, rounds: 1, score: 1620, cleared: vec![(1, 309, 1620)], dead_seconds: Some(311), replay_seconds: 314, build: "ui-83".into(), stable: true }
     }
 
     /// A replay of a player who left after clearing three rounds (no death in it)
     fn facts_left() -> Facts {
         Facts {
-            seed: 4_242_424, mode: "ranked".into(), rounds: 3, score: 9000, cleared: vec![(1, 300, 1620), (2, 520, 4000), (3, 760, 9000)], dead_seconds: None, replay_seconds: 800,
+            seed: 4_242_424, mode: "ranked".into(), table: None, rounds: 3, score: 9000, cleared: vec![(1, 300, 1620), (2, 520, 4000), (3, 760, 9000)], dead_seconds: None, replay_seconds: 800,
             build: "ui-83".into(), stable: true,
         }
     }
@@ -843,6 +1007,31 @@ mod tests {
         let mut practice = facts_left();
         practice.mode = "hard".into();
         assert_eq!(judge(&claim(3, 790, 9000), &practice).0, REJECTED, "not Ranked");
+    }
+
+    #[test]
+    fn on_table_2_a_longer_time_is_the_better_claim() {
+        // a replay on table 2: three rounds, dead at 790 s
+        let f = Facts { table: Some(2), dead_seconds: Some(790), ..facts_left() };
+        let c = |rounds, seconds, table| Claim { table, ..claim(rounds, seconds, if rounds == 3 { 9000 } else { 4000 }) };
+        assert_eq!(judge(&c(3, 790, 2), &f).0, VERIFIED, "to the second");
+        assert_eq!(judge(&c(3, 792, 2), &f).0, VERIFIED, "(slack)");
+        assert_eq!(judge(&c(3, 600, 2), &f).0, VERIFIED, "less time is worse here: let stand");
+        let (s, why) = judge(&c(3, 797, 2), &f);
+        assert!(s == REJECTED && why.contains("died at 790"), "{} {}", s, why);
+        assert_eq!(judge(&c(2, 797, 2), &f).0, REJECTED, "with fewer rounds too");
+        assert_eq!(judge(&c(4, 790, 2), &f).0, REJECTED, "a round more");
+        // a player who left: to the replay's end, no longer
+        let left = Facts { dead_seconds: None, ..f.clone() };
+        assert_eq!(judge(&c(3, 805, 2), &left).0, VERIFIED);
+        assert_eq!(judge(&c(3, 806, 2), &left).0, REJECTED);
+        // the other table, either way round; an old checker proves nothing about table 2, and all it did about table 1
+        let (s, why) = judge(&c(3, 790, 1), &f);
+        assert!(s == REJECTED && why.contains("wave table 2"), "{} {}", s, why);
+        assert_eq!(judge(&c(3, 790, 2), &Facts { table: Some(1), ..f.clone() }).0, REJECTED);
+        assert_eq!(judge(&c(3, 790, 2), &Facts { table: None, ..f.clone() }).0, UNCHECKABLE);
+        assert_eq!(judge(&c(3, 790, 1), &Facts { table: Some(1), ..f.clone() }).0, VERIFIED);
+        assert_eq!((least_seconds(1, 3), least_seconds(2, 3), least_seconds(2, 1), least_seconds(2, 0)), (390, 440, 240, 0));
     }
 
     #[test]
@@ -881,6 +1070,21 @@ mod tests {
         assert_eq!((rounds, status, note.as_str()), (12, NOT_CHECKED, ""), "the old run is there, not checked yet");
         drop(conn);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_week_never_changes_its_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let monday = 1_797_811_200i64;
+        let this = week_of(monday);
+        assert_eq!((week_table(&conn, this), table2_from(&conn)), (1, None), "unset: never");
+        assert!(set_table2_from(&conn, Some(this), monday).is_err(), "the week under way ends as it began");
+        set_table2_from(&conn, Some(this + 1), monday).unwrap();
+        assert_eq!((week_table(&conn, this), week_table(&conn, this - 1), week_table(&conn, this + 1), week_table(&conn, this + 9)), (1, 1, 2, 2));
+        // taken back: the weeks that have their seed keep their table, the later ones are of table 1 again
+        set_table2_from(&conn, None, monday + WEEK).unwrap();
+        assert_eq!((week_table(&conn, this + 1), week_table(&conn, this + 2)), (2, 1));
     }
 
     #[test]
