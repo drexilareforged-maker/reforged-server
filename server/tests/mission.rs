@@ -124,6 +124,45 @@ fn a_mission_for_two() {
     let _ = std::fs::remove_dir_all(&s.data);
 }
 
+// (TODO 340) An army each and a higher unit limit: the lobby as made and changed, each player's own faction, a launcher of today
+// let in and named, the start, and the record: never rated either
+#[test]
+fn a_mission_with_an_army_each() {
+    let s = start("each");
+    let u = users(&s, &["Alice", "Bob", "Carol"]);
+    let (a, b, c) = (u[0].as_str(), u[1].as_str(), u[2].as_str());
+    let (st, v) = host(&s, a, json!({ "version": "ui-114", "launcher": "0.23.25", "max_players": 3, "setup": { "options": { "Difficulty": "1", "ReforgedCoop": "on", "ReforgedCampaignUnits": "1500" } } }));
+    assert_eq!(st, 200, "{}", v);
+    let id = v["lobby"]["id"].as_u64().unwrap();
+    let at = |x: &str| format!("lobbies/{}/{}", id, x);
+    assert_eq!(v["lobby"]["setup"]["options"], json!({ "ReforgedCoop": "on", "ReforgedMode": "reforged", "Difficulty": "1", "ReforgedCampaignUnits": "1500" }));
+    let list = get(&s, "lobbies?auto=1&campaign=1", b);
+    assert_eq!((list["campaign_each"].clone(), list["lobbies"][0]["army_each"].clone(), list["lobbies"][0]["units"].clone()), (json!(true), json!(true), json!("1500")));
+    assert_eq!(post(&s, &at("setup"), a, json!({ "options": { "ReforgedCampaignUnits": "1000" } })).0, 200);
+
+    assert_eq!(post(&s, "lobbies/join", b, json!({ "id": id, "client": 2, "version": "ui-114", "faction": 3, "launcher": "0.23.25" })).0, 200);
+    assert_eq!(post(&s, "lobbies/join", c, json!({ "id": id, "client": 2, "version": "ui-114", "faction": 1, "launcher": "0.23.24" })).0, 200);
+    let (st, v) = post(&s, &at("me"), b, json!({ "faction": 1 }));
+    assert_eq!((st, v["lobby"]["setup"]["slots"].as_array().unwrap().iter().map(|x| x["faction"].as_u64().unwrap()).collect::<Vec<_>>()), (200, vec![2, 1, 1]));
+    for who in [b, c] {
+        assert_eq!(post(&s, &at("me"), who, json!({ "ready": true })).0, 200);
+    }
+    let launch = || post(&s, &at("launch"), a, json!({ "rev": get(&s, &at("events?after=0&wait=0"), a)["lobby"]["setup"]["rev"] }));
+    let (st, v) = launch();
+    assert!(st == 400 && v["error"] == json!("Carol's launcher is 0.23.24: an army each needs 0.23.25 or newer."), "{} {}", st, v);
+    post(&s, &at("leave"), c, json!({}));
+    let game = get(&s, &at("events?after=0&wait=0"), a)["lobby"]["game"].as_str().unwrap().to_string();
+    let (st, v) = launch();
+    assert_eq!(st, 200, "{}", v);
+    assert_eq!(post(&s, &at("launched"), a, json!({})).0, 200);
+    for who in [a, b] {
+        assert_eq!(post(&s, &format!("games/{}/result", game), who, json!({ "results": [{ "army": 1, "result": "victory", "seq": 1 }, { "army": 2, "result": "victory", "seq": 2 }], "beats": 20000 })).0, 200);
+    }
+    let g = sc64_server::db::Db::open(&s.data).unwrap().game_by_key(&game).unwrap();
+    assert_eq!((g.status.as_str(), g.rated, g.why.as_str()), ("done", false, "A campaign mission."));
+    let _ = std::fs::remove_dir_all(&s.data);
+}
+
 #[test]
 fn a_mission_nobody_reported_has_no_result() {
     let s = start("none");

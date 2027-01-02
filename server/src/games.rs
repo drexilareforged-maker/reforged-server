@@ -7,7 +7,7 @@
 //   and two players' launchers agreeing on the result (one alone can't rate a game it reports: it waits ten minutes
 //   for another, then the game is kept unrated).
 //   Ranks: the winning side first; the others by when their last army fell (later is better); a draw ranks all equal.
-//   A campaign mission (mission.rs) is never rated: its players share the first army, and that army's end is everybody's.
+//   A campaign mission (mission.rs) is never rated: its players are one side, the first army's, and that army's end is everybody's.
 //   Teams by the lobby's team numbers, team 0 being each army on its own (free for all).
 use crate::db::{now, Db};
 use crate::ratings::{rate, Rating};

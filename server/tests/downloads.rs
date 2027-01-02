@@ -82,10 +82,10 @@ fn downloads_counted_per_file_per_day_and_nothing_else() {
     // counted: a plain GET (twice), a GET from the first byte, a GET through the proxy's address header
     assert_eq!(status_of(ureq::get(&file("game-ui-55.zip")).call()), 200);
     assert_eq!(status_of(ureq::get(&file("game-ui-55.zip")).call()), 200);
-    assert_eq!(status_of(ureq::get(&file("game-ui-55.zip")).set("Range", "bytes=0-").call()), 200);
+    assert_eq!(status_of(ureq::get(&file("game-ui-55.zip")).set("Range", "bytes=0-").call()), 206);
     assert_eq!(status_of(ureq::get(&file("Reforged-0.18.3-setup.exe")).set("X-Forwarded-For", "198.51.100.40").call()), 200);
     // not counted: the rest of a download, a HEAD, a file that isn't there, the manifest
-    assert_eq!(status_of(ureq::get(&file("game-ui-55.zip")).set("Range", "bytes=100000-").call()), 200);
+    assert_eq!(status_of(ureq::get(&file("game-ui-55.zip")).set("Range", "bytes=100000-").call()), 206);
     assert_eq!(status_of(ureq::head(&file("game-ui-55.zip")).call()), 200);
     assert_eq!(status_of(ureq::get(&file("nothing.zip")).call()), 404);
     assert_eq!(status_of(ureq::get(&file("manifest.json")).call()), 404);
@@ -111,5 +111,53 @@ fn downloads_counted_per_file_per_day_and_nothing_else() {
     assert_eq!(v["days"][0]["day"], json!(day_name(today())));
     assert_eq!(v["days"][0]["total"], json!(4));
     assert_eq!(v["files"]["game-ui-55.zip"], json!(3));
+    let _ = std::fs::remove_dir_all(&s.data);
+}
+
+// (0.9.10) a download that broke off goes on where it stopped: what the launchers ask since 0.18.3
+#[test]
+fn the_rest_of_a_download() {
+    let whole: Vec<u8> = (0..700_001u32).map(|i| (i * 31 % 251) as u8).collect();
+    let w = whole.clone();
+    let s = start("range", move |data| {
+        std::fs::create_dir_all(data.join("files")).unwrap();
+        std::fs::write(data.join("files").join("game-ui-55.zip"), &w).unwrap();
+        std::fs::write(data.join("files").join("empty.zip"), b"").unwrap();
+    });
+    let url = format!("{}/files/game-ui-55.zip", s.base);
+    let get = |range: &str, if_range: bool| {
+        let mut r = ureq::get(&url).set("Range", range);
+        if if_range {
+            r = r.set("If-Range", "\"x\"");
+        }
+        let r = r.call().unwrap();
+        let (code, cr, len) = (r.status(), r.header("Content-Range").unwrap_or("").to_string(), r.header("Content-Length").unwrap().parse::<usize>().unwrap());
+        let mut b = Vec::new();
+        r.into_reader().read_to_end(&mut b).unwrap();
+        assert_eq!(b.len(), len, "{}", range);
+        (code, cr, b)
+    };
+    for (range, a, b) in [("bytes=300000-", 300_000, 700_001), ("bytes=0-", 0, 700_001), ("bytes=700000-", 700_000, 700_001), ("bytes=10-19", 10, 20), ("bytes=699990-9999999", 699_990, 700_001), ("bytes=-500", 699_501, 700_001)] {
+        let (code, cr, got) = get(range, false);
+        assert_eq!((code, cr), (206, format!("bytes {}-{}/700001", a, b - 1)), "{}", range);
+        assert!(got == whole[a..b], "{}: other bytes", range);
+    }
+    // not understood, several parts, or asked against a mark this server doesn't give: the whole file, as before
+    for (range, mark) in [("bytes=0-9,20-29", false), ("lines=3-", false), ("bytes=9-3", false), ("bytes=-", false), ("bytes=+5-", false), ("bytes=300000-", true)] {
+        let (code, cr, got) = get(range, mark);
+        assert_eq!((code, cr.as_str()), (200, ""), "{}", range);
+        assert!(got == whole, "{}", range);
+    }
+    // outside the file: 416 with its length (the launcher then starts again)
+    for range in ["bytes=700001-", "bytes=99999999999-", "bytes=-0"] {
+        match ureq::get(&url).set("Range", range).call() {
+            Err(ureq::Error::Status(416, r)) => assert_eq!(r.header("Content-Range"), Some("bytes */700001"), "{}", range),
+            r => panic!("{}: {:?}", range, r),
+        }
+    }
+    assert_eq!(status_of(ureq::get(&format!("{}/files/empty.zip", s.base)).call()), 200);
+    assert_eq!(status_of(ureq::get(&format!("{}/files/empty.zip", s.base)).set("Range", "bytes=0-").call()), 416);
+    let h = ureq::head(&url).set("Range", "bytes=5-").call().unwrap();
+    assert_eq!((h.status(), h.header("Content-Length")), (200, Some("700001")));
     let _ = std::fs::remove_dir_all(&s.data);
 }

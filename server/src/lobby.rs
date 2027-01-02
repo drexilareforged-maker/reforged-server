@@ -47,6 +47,8 @@ pub struct Member {
     /// (server 0.5.0) Its trips to the relay in ms and its PC's speed (a score its launcher measures), for the lobby
     pub ping: Option<u32>,
     pub cpu: Option<u32>,
+    /// (TODO 340) It watches the mission's briefing now (its launcher says so: stats.briefing)
+    pub briefing: bool,
     /// (server 0.7.9) What its launcher says this PC lacks for the lobby: the map and the sim mods (by name), and how it
     /// is getting them ("vault", "host", or not at all); shown to everyone, so the lobby says WHO is missing what
     pub need: Option<Need>,
@@ -122,7 +124,7 @@ impl Member {
     }
 
     fn new(user: User, ticket: [u8; 16], version: String) -> Member {
-        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, need: None, joined: Instant::now(), says_need: false, had_at: None, launcher: String::new(), relay_proto: 0, relay_pings: HashMap::new(), main_unreachable: false, relay_at: None, data_at_main: None, data_since: None, answered_at_main: None, deaf: false, heard_by_leg: None }
+        Member { user, ticket, last_seen: Instant::now(), relay_addr: None, version, ready: false, said: Vec::new(), ping: None, cpu: None, briefing: false, need: None, joined: Instant::now(), says_need: false, had_at: None, launcher: String::new(), relay_proto: 0, relay_pings: HashMap::new(), main_unreachable: false, relay_at: None, data_at_main: None, data_since: None, answered_at_main: None, deaf: false, heard_by_leg: None }
     }
 }
 
@@ -253,6 +255,10 @@ impl Lobby {
             v["watching"] = json!(s.observers.len());
             if s.campaign() {
                 v["difficulty"] = s.options.get("Difficulty").cloned().unwrap_or(Value::Null);
+                // (TODO 340: an army each or one together, and the unit limit. That they are said at all tells a launcher that
+                // this server lets the host choose them)
+                v["army_each"] = json!(s.army_each());
+                v["units"] = json!(s.mission_units());
             }
         }
         if self.auto.is_some() {
@@ -268,6 +274,11 @@ impl Lobby {
     /// (0.9.9, TODO 265) Whether it is a campaign mission's lobby (mission.rs)
     pub fn campaign(&self) -> bool {
         self.setup.as_ref().map_or(false, |s| s.campaign())
+    }
+
+    /// What its mission asks of everybody's launcher and game; None: no mission's lobby
+    fn mission_needs(&self) -> Option<mission::Needs> {
+        self.setup.as_ref().filter(|s| s.campaign()).map(|s| s.needs())
     }
 
     /// The players in starts (their accounts): the list's average rating is theirs.
@@ -347,11 +358,16 @@ impl Lobby {
                 o["cheats_old"] = json!(true);
             }
             // (and in a mission's lobby: whose launcher, whose game)
-            if self.campaign() && !mission::knows(&m.launcher) {
-                o["campaign_old"] = json!(true);
+            if let Some(needs) = self.mission_needs() {
+                if !needs.launcher(&m.launcher) {
+                    o["campaign_old"] = json!(true);
+                }
+                if !needs.game(&m.version) {
+                    o["build_old"] = json!(true);
+                }
             }
-            if self.campaign() && !mission::plays(&m.version) {
-                o["build_old"] = json!(true);
+            if m.briefing {
+                o["briefing"] = json!(true);
             }
             o
         }).collect::<Vec<_>>());
@@ -394,7 +410,7 @@ impl Lobby {
             if m.user.id != self.host && !m.ready {
                 out.push(format!("{} isn't Ready.", m.user.name));
             }
-            if m.user.id != self.host && !self.version.is_empty() && m.version != self.version && !(s.campaign() && !mission::plays(&m.version)) {
+            if m.user.id != self.host && !self.version.is_empty() && m.version != self.version && self.mission_needs().map_or(true, |n| n.game(&m.version)) {
                 out.push(format!("{} has game version {}, the host {}: both need the same.", m.user.name, if m.version.is_empty() { "unknown" } else { &m.version }, self.version));
             }
             // (U1, 2026-12-11) the host's "Observers: not allowed": nobody may watch, the host neither
@@ -757,7 +773,11 @@ impl Lobbies {
             } else if stats.get("ping").and_then(Value::as_u64).is_some() {
                 m.main_unreachable = false;
             }
-            if first {
+            // (TODO 340) told to the lobby when it changes
+            let briefing = stats.get("briefing").and_then(Value::as_bool).unwrap_or(m.briefing);
+            let news = briefing != m.briefing;
+            m.briefing = briefing;
+            if first || news {
                 let user = m.user.clone();
                 l.push("stats", Some(user));
             }
@@ -1159,7 +1179,7 @@ impl Lobbies {
         if l.setup.as_ref().map_or(false, |s| s.cheats()) && !knows_cheats(launcher) {
             return Err("This battle has cheats on, which your launcher is too old for: update your launcher (the Continue button), then come back.".into());
         }
-        if l.campaign() && !mission::knows(launcher) {
+        if l.mission_needs().map_or(false, |n| !n.launcher(launcher)) {
             return Err(mission::OLD_LAUNCHER.into());
         }
         let game = l.game.clone();

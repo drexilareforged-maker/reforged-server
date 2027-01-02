@@ -404,8 +404,9 @@ async fn list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<H
         x["friend"] = json!(f);
     }
     list.sort_by_key(|x| x["friend"] != true);
-    // ("campaign": this server has such lobbies; an older one doesn't say it, and a launcher then offers none)
-    Ok(Json(json!({ "lobbies": list, "campaign": true })))
+    // ("campaign": this server has such lobbies; an older one doesn't say it, and a launcher then offers none. TODO 340: likewise
+    // "campaign_each": their host may choose an army each and a higher unit limit)
+    Ok(Json(json!({ "lobbies": list, "campaign": true, "campaign_each": true })))
 }
 
 // (0.7.1) One open lobby as the launcher's games list shows it before joining (lobby.rs Lobby::view): each player's rating
@@ -1011,15 +1012,28 @@ async fn file(State(app): State<Arc<App>>, Path(name): Path<String>, method: axu
         return Err(ApiError(StatusCode::NOT_FOUND, "No such file.".into()));
     }
     let path = app.data.join("files").join(&name);
-    let file = tokio::fs::File::open(&path).await.map_err(|_| ApiError(StatusCode::NOT_FOUND, "No such file.".into()))?;
+    let mut file = tokio::fs::File::open(&path).await.map_err(|_| ApiError(StatusCode::NOT_FOUND, "No such file.".into()))?;
     let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    // (0.9.10) the rest of a download that broke off: only the part asked for
+    let part = if method == axum::http::Method::GET { crate::downloads::part(&headers, len) } else { crate::downloads::Part::Whole };
+    if part == crate::downloads::Part::Outside {
+        return Ok((StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{}", len))]).into_response());
+    }
     // (0.7.3) counted: a GET from the file's start (downloads.rs); the count is the day's number, nothing about who
     if method == axum::http::Method::GET && crate::downloads::counts(&headers) {
         crate::downloads::count(&app.data, &name);
     }
     // (sent in pieces, not read whole: a game build is tens of MB)
+    if let crate::downloads::Part::Some(first, n) = part {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        file.seek(std::io::SeekFrom::Start(first)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{}: {}", name, e)))?;
+        let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file.take(n), 256 * 1024));
+        let heads = [(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_LENGTH, n.to_string()),
+            (header::CONTENT_RANGE, format!("bytes {}-{}/{}", first, first + n - 1, len)), (header::ACCEPT_RANGES, "bytes".to_string())];
+        return Ok((StatusCode::PARTIAL_CONTENT, heads, body).into_response());
+    }
     let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024));
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_LENGTH, len.to_string())], body).into_response())
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_LENGTH, len.to_string()), (header::ACCEPT_RANGES, "bytes".to_string())], body).into_response())
 }
 
 #[cfg(test)]

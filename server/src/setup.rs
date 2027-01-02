@@ -326,14 +326,14 @@ impl Setup {
             self.rev += 1;
             return;
         }
-        let (color, mission) = (self.free_color(), self.campaign());
+        let color = self.free_color();
+        // (a mission's players share its one army, or pick as its own rule says: mission.rs)
+        let faction = if self.campaign() { self.mission_faction(faction) } else { faction.min(FACTIONS) };
         match self.slots.iter_mut().find(|s| s.kind == Kind::Open) {
             Some(s) => {
                 s.kind = Kind::Player;
                 s.user = Some(user);
-                if !mission {
-                    s.faction = faction.min(FACTIONS);  // (a mission's players share its one army)
-                }
+                s.faction = faction;
                 s.color = color;
             }
             None => self.observers.push(user),
@@ -657,7 +657,7 @@ impl Setup {
     ///   { "faction": f }, { "team": t }, { "color": c }   their army's
     pub fn member_change(&mut self, user: i64, op: &Value) -> Result<(), String> {
         if self.campaign() {
-            return Err("A mission's players share one army: the host sets it up.".into());
+            return self.mission_member_change(user, op);
         }
         // A resumed game: a member takes an empty player's seat (their own, or one whose player isn't here) or leaves
         // theirs to watch; the army itself (faction, team, colour) is the save's.

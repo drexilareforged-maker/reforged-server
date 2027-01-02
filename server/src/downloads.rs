@@ -47,6 +47,46 @@ pub fn counts(headers: &HeaderMap) -> bool {
     }
 }
 
+/// (0.9.10) Which part of a file of `len` bytes a request asks for
+#[derive(Debug, PartialEq)]
+pub enum Part {
+    /// no Range, or one this server does not read (several parts, another unit): the whole file
+    Whole,
+    /// the first byte and how many
+    Some(u64, u64),
+    /// a Range that lies outside the file: 416
+    Outside,
+}
+
+/// (0.9.10) The rest of a download that broke off ("Range: bytes=N-"; the launchers ask so since 0.18.3, and were given
+/// the whole file again until now). An If-Range asks for the same file as before, which this server can't confirm: whole.
+pub fn part(headers: &HeaderMap, len: u64) -> Part {
+    let Some(r) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else { return Part::Whole };
+    if headers.contains_key(header::IF_RANGE) {
+        return Part::Whole;
+    }
+    let Some((from, to)) = r.trim().strip_prefix("bytes=").filter(|s| !s.contains(',')).and_then(|s| s.split_once('-')) else { return Part::Whole };
+    let num = |s: &str| -> Option<u64> { let s = s.trim(); if s.bytes().all(|b| b.is_ascii_digit()) { s.parse().ok() } else { None } };
+    let (first, last) = match (from.trim().is_empty(), to.trim().is_empty()) {
+        (true, true) => return Part::Whole,
+        // ("-500": the last 500 bytes)
+        (true, false) => match num(to) {
+            Some(0) => return Part::Outside,
+            Some(n) => (len.saturating_sub(n), len.saturating_sub(1)),
+            None => return Part::Whole,
+        },
+        (false, true) => match num(from) {
+            Some(a) => (a, len.saturating_sub(1)),
+            None => return Part::Whole,
+        },
+        (false, false) => match (num(from), num(to)) {
+            (Some(a), Some(b)) if a <= b => (a, b.min(len.saturating_sub(1))),
+            _ => return Part::Whole,
+        },
+    };
+    if first >= len { Part::Outside } else { Part::Some(first, last - first + 1) }
+}
+
 /// The file's day count, read (an unreadable or missing file is an empty day)
 fn read_day(path: &Path) -> BTreeMap<String, u64> {
     std::fs::read_to_string(path)
